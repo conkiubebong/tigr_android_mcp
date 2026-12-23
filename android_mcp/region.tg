@@ -1,0 +1,55 @@
+"""Screen regions: parse "x,y,w,h" (pixels or percent) and clamp to the screen."""
+
+
+class Region:
+    x: int
+    y: int
+    w: int
+    h: int
+
+    def __init__(self, x: int, y: int, w: int, h: int) -> None:
+        self.x = x
+        self.y = y
+        self.w = w
+        self.h = h
+
+
+def _number(part: str) -> int:
+    if len(part) == 0 or len(part) > 6:
+        raise ValueError("region: bad number")
+    value: int = 0
+    for ch in part:
+        if ch < "0" or ch > "9":
+            raise ValueError("region: bad number")
+        value = value * 10 + (ord(ch) - ord("0"))
+    return value
+
+
+def _length(part: str, full: int) -> int:
+    text: str = part.strip()
+    if text.endswith("%"):
+        percent: int = _number(text[0:len(text) - 1])
+        if percent > 100:
+            raise ValueError("region: percent above 100")
+        return full * percent // 100
+    return _number(text)
+
+
+def parse_region(text: str, width: int, height: int) -> Region:
+    """Empty text is the whole screen. The result always lies inside it."""
+    if text.strip() == "":
+        return Region(0, 0, width, height)
+    parts: list[str] = text.split(",")
+    if len(parts) != 4:
+        raise ValueError("region must be x,y,w,h")
+    x: int = _length(parts[0], width)
+    y: int = _length(parts[1], height)
+    w: int = _length(parts[2], width)
+    h: int = _length(parts[3], height)
+    if x >= width or y >= height:
+        raise ValueError("region starts outside the " + str(width) + "x" + str(height) + " screen")
+    w = min(w, width - x)
+    h = min(h, height - y)
+    if w <= 0 or h <= 0:
+        raise ValueError("region is empty")
+    return Region(x, y, w, h)

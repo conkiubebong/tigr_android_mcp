@@ -1,0 +1,168 @@
+"""Parse `uiautomator dump` XML and list the nodes of one screen region."""
+
+from android_mcp.region import Region
+
+
+class UiNode:
+    cls: str
+    text: str
+    desc: str
+    res_id: str
+    clickable: bool
+    x1: int
+    y1: int
+    x2: int
+    y2: int
+
+    def __init__(self) -> None:
+        self.cls = ""
+        self.text = ""
+        self.desc = ""
+        self.res_id = ""
+        self.clickable = False
+        self.x1 = 0
+        self.y1 = 0
+        self.x2 = 0
+        self.y2 = 0
+
+
+def _unescape(value: str) -> str:
+    if value.find("&") < 0:
+        return value
+    out: list[str] = []
+    i: int = 0
+    n: int = len(value)
+    while i < n:
+        ch: str = value[i]
+        end: int = value.find(";", i + 1) if ch == "&" else -1
+        if end < 0 or end - i > 10:
+            out.append(ch)
+            i += 1
+            continue
+        name: str = value[i + 1:end]
+        if name == "amp":
+            out.append("&")
+        elif name == "lt":
+            out.append("<")
+        elif name == "gt":
+            out.append(">")
+        elif name == "quot":
+            out.append("\"")
+        elif name == "apos":
+            out.append("'")
+        elif name.startswith("#"):
+            hexa: bool = name.startswith("#x")
+            code: int = 0
+            for d in name[2 if hexa else 1:len(name)].lower():
+                at: int = "0123456789abcdef".find(d)
+                if at < 0 or (not hexa and at > 9):
+                    code = -1
+                    break
+                code = code * (16 if hexa else 10) + at
+            if code == 10 or code == 13 or code == 9:
+                out.append(" ")
+            elif code > 0 and code < 1114112:
+                out.append(chr(code))
+        else:
+            out.append(value[i:end + 1])
+        i = end + 1
+    return "".join(out)
+
+
+def _attribute(tag: str, name: str) -> str:
+    key: str = " " + name + "=\""
+    start: int = tag.find(key)
+    if start < 0:
+        return ""
+    start += len(key)
+    end: int = tag.find("\"", start)
+    if end < 0:
+        return ""
+    return _unescape(tag[start:end])
+
+
+def _bounds(value: str, node: UiNode) -> bool:
+    """Read "[x1,y1][x2,y2]"."""
+    numbers: list[int] = []
+    current: int = 0
+    digits: bool = False
+    sign: int = 1
+    for ch in value:
+        if ch >= "0" and ch <= "9":
+            current = current * 10 + (ord(ch) - ord("0"))
+            digits = True
+        elif ch == "-":
+            sign = -1
+        elif digits:
+            numbers.append(current * sign)
+            current = 0
+            digits = False
+            sign = 1
+    if len(numbers) != 4:
+        return False
+    node.x1 = numbers[0]
+    node.y1 = numbers[1]
+    node.x2 = numbers[2]
+    node.y2 = numbers[3]
+    return True
+
+
+def parse_nodes(xml: str) -> list[UiNode]:
+    nodes: list[UiNode] = []
+    at: int = xml.find("<node ")
+    while at >= 0:
+        end: int = xml.find(">", at)
+        if end < 0:
+            break
+        tag: str = xml[at:end]
+        node: UiNode = UiNode()
+        if _bounds(_attribute(tag, "bounds"), node):
+            node.cls = _attribute(tag, "class")
+            node.text = _attribute(tag, "text")
+            node.desc = _attribute(tag, "content-desc")
+            node.res_id = _attribute(tag, "resource-id")
+            node.clickable = _attribute(tag, "clickable") == "true"
+            nodes.append(node)
+        at = xml.find("<node ", end)
+    return nodes
+
+
+def in_region(node: UiNode, area: Region, mode: str) -> bool:
+    """mode: intersects (any overlap), center (tap point inside), inside (fully inside)."""
+    right: int = area.x + area.w
+    bottom: int = area.y + area.h
+    if mode == "inside":
+        return node.x1 >= area.x and node.y1 >= area.y and node.x2 <= right and node.y2 <= bottom
+    if mode == "center":
+        cx: int = (node.x1 + node.x2) // 2
+        cy: int = (node.y1 + node.y2) // 2
+        return cx >= area.x and cx < right and cy >= area.y and cy < bottom
+    if mode == "intersects":
+        return node.x1 < right and node.x2 > area.x and node.y1 < bottom and node.y2 > area.y
+    raise ValueError("mode must be intersects, center or inside")
+
+
+def format_nodes(nodes: list[UiNode], area: Region, mode: str, contains: str, everything: bool) -> str:
+    """One line per node. Without `everything`, only nodes with a label or that can be tapped."""
+    needle: str = contains.lower()
+    lines: list[str] = []
+    for node in nodes:
+        if node.x2 <= node.x1 or node.y2 <= node.y1 or not in_region(node, area, mode):
+            continue
+        if not everything and node.text == "" and node.desc == "" and not node.clickable:
+            continue
+        if needle != "" and (node.text + "\n" + node.desc + "\n" + node.res_id).lower().find(needle) < 0:
+            continue
+        line: str = node.cls[node.cls.rfind(".") + 1:len(node.cls)]
+        if node.text != "":
+            line += " \"" + node.text + "\""
+        if node.desc != "":
+            line += " desc=\"" + node.desc + "\""
+        if node.res_id != "":
+            line += " id=" + node.res_id[node.res_id.find("/") + 1:len(node.res_id)]
+        line += " bounds=" + str(node.x1) + "," + str(node.y1) + "," + str(node.x2 - node.x1) + "," + str(node.y2 - node.y1)
+        line += " tap=" + str((node.x1 + node.x2) // 2) + "," + str((node.y1 + node.y2) // 2)
+        if node.clickable:
+            line += " clickable"
+        lines.append(line)
+    return "\n".join(lines)

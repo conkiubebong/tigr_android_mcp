@@ -1,0 +1,403 @@
+"""tigr-agent: the MCP server that runs on the phone (Android shell user).
+
+    tigr-agent --stdio                                   MCP over stdin/stdout
+    tigr-agent info
+    tigr-agent shot --out FILE [--region R] [--scale N]
+    tigr-agent dump [--region R] [--mode M] [--contains T] [--all]
+"""
+
+import sys
+import mem
+from android_mcp.region import Region, parse_region
+from android_mcp.uidump import parse_nodes, format_nodes
+from android_mcp.png import encode_png
+from tigr_json import JsonObject, parse_object
+
+VERSION: str = "0.1.0"
+_MAX_FILE: int = 67108864
+
+# android-arm64 (DaoMai 0.2.37): a `str` argument corrupts the arguments after it, so a
+# str may only be the sole parameter. Paths go through strdup first.
+@extern("C", dll="libc.so", name="system")
+def _system(command: str) -> i32: pass
+@extern("C", dll="libc.so", name="open")
+def _open(path: int, flags: int) -> i32: pass
+@extern("C", dll="libc.so", name="creat")
+def _creat(path: int, mode: int) -> i32: pass
+@extern("C", dll="libc.so", name="close")
+def _close(fd: int) -> i32: pass
+@extern("C", dll="libc.so", name="read")
+def _read(fd: int, data: int, count: int) -> int: pass
+@extern("C", dll="libc.so", name="write")
+def _write(fd: int, data: int, count: int) -> int: pass
+@extern("C", dll="libc.so", name="calloc")
+def _calloc(count: int, size: int) -> int: pass
+@extern("C", dll="libc.so", name="free")
+def _free(data: int) -> None: pass
+@extern("C", dll="libc.so", name="getpid")
+def _getpid() -> i32: pass
+@extern("C", dll="libc.so", name="strdup")
+def _strdup(text: str) -> int: pass
+@extern("C", dll="libc.so", name="strlen")
+def _strlen(text: str) -> int: pass
+@extern("C", dll="libc.so", name="memcpy")
+def _memcpy_in(dst: int, src: bytearray, count: int) -> int: pass
+
+
+def _emit(fd: int, data: int, count: int) -> None:
+    sent: int = 0
+    while sent < count:
+        n: int = _write(fd, data + sent, count - sent)
+        if n <= 0:
+            raise OSError("write failed")
+        sent += n
+
+
+def _say(text: str, fd: int = 1) -> None:
+    line: str = text + "\n"
+    ptr: int = _strdup(line)
+    _emit(fd, ptr, _strlen(line))
+    _free(ptr)
+
+
+def _temp(suffix: str) -> str:
+    return "/data/local/tmp/tigr-" + str(int(_getpid())) + suffix
+
+
+def _word(value: str) -> str:
+    return "'" + value.replace("'", "'\\''") + "'"
+
+
+def _shell(command: str) -> bool:
+    return int(_system(command)) == 0
+
+
+class _Buffer:
+    ptr: int
+    size: int
+
+    def __init__(self, ptr: int, size: int) -> None:
+        self.ptr = ptr
+        self.size = size
+
+
+def _load(path: str) -> _Buffer:
+    """Read a whole file into C memory and delete it."""
+    name: int = _strdup(path)
+    fd: int = int(_open(name, 0))
+    _free(name)
+    if fd < 0:
+        raise OSError("cannot open " + path)
+    capacity: int = 1048576
+    ptr: int = _calloc(1, capacity)
+    size: int = 0
+    while True:
+        if size == capacity:
+            if capacity >= _MAX_FILE:
+                raise OSError("file is too large: " + path)
+            bigger: int = _calloc(1, capacity * 2)
+            for i in range(size):
+                mem.write_u8(bigger + i, mem.read_u8(ptr + i))
+            _free(ptr)
+            ptr = bigger
+            capacity *= 2
+        n: int = _read(fd, ptr + size, capacity - size)
+        if n <= 0:
+            break
+        size += n
+    _close(fd)
+    _system("rm -f " + path)
+    return _Buffer(ptr, size)
+
+
+class _Screen:
+    pixels: _Buffer
+    width: int
+    height: int
+    offset: int
+
+    def __init__(self, pixels: _Buffer, width: int, height: int, offset: int) -> None:
+        self.pixels = pixels
+        self.width = width
+        self.height = height
+        self.offset = offset
+
+
+def _capture() -> _Screen:
+    path: str = _temp(".raw")
+    if not _shell("screencap > " + path + " 2>/dev/null"):
+        raise OSError("screencap failed")
+    raw: _Buffer = _load(path)
+    if raw.size < 16:
+        raise OSError("screencap returned no image")
+    width: int = mem.read_u32(raw.ptr)
+    height: int = mem.read_u32(raw.ptr + 4)
+    layout: int = mem.read_u32(raw.ptr + 8)
+    offset: int = raw.size - width * height * 4
+    if (layout != 1 and layout != 2) or (offset != 12 and offset != 16):
+        _free(raw.ptr)
+        raise OSError("unsupported screencap format " + str(layout) + " " + str(width) + "x" + str(height))
+    return _Screen(raw, width, height, offset)
+
+
+class Shot:
+    png: bytearray
+    area: Region
+    width: int
+    height: int
+
+    def __init__(self, png: bytearray, area: Region, width: int, height: int) -> None:
+        self.png = png
+        self.area = area
+        self.width = width
+        self.height = height
+
+
+def take_shot(region: str, scale: int) -> Shot:
+    if scale < 1 or scale > 8:
+        raise ValueError("scale must be 1..8")
+    screen: _Screen = _capture()
+    area: Region = parse_region(region, screen.width, screen.height)
+    width: int = max(1, area.w // scale)
+    height: int = max(1, area.h // scale)
+    rows: bytearray = bytearray((1 + width * 3) * height)
+    at: int = 0
+    base: int = screen.pixels.ptr + screen.offset
+    for y in range(height):
+        at += 1
+        source: int = base + ((area.y + y * scale) * screen.width + area.x) * 4
+        for x in range(width):
+            pixel: int = mem.read_u32(source + x * scale * 4)
+            rows[at] = u8(pixel & 255)
+            rows[at + 1] = u8((pixel >> 8) & 255)
+            rows[at + 2] = u8((pixel >> 16) & 255)
+            at += 3
+    _free(screen.pixels.ptr)
+    return Shot(encode_png(rows, width, height), area, screen.width, screen.height)
+
+
+def _property(name: str) -> str:
+    path: str = _temp(".prop")
+    _system("getprop " + name + " > " + path)
+    data: _Buffer = _load(path)
+    text: str = _text(data).strip()
+    return text
+
+
+def _utf8(data: bytearray) -> str:
+    parts: list[str] = []
+    n: int = len(data)
+    i: int = 0
+    while i < n:
+        first: int = int(data[i])
+        if first < 128:
+            parts.append(chr(first))
+            i += 1
+            continue
+        extra: int = 3 if first >= 240 else (2 if first >= 224 else 1)
+        code: int = first & (63 >> extra)
+        for k in range(1, extra + 1):
+            code = (code << 6) | (int(data[i + k]) & 63 if i + k < n else 0)
+        parts.append(chr(code) if code < 1114112 else "?")
+        i += extra + 1
+    return "".join(parts)
+
+
+def _text(data: _Buffer) -> str:
+    """Decode UTF-8 from C memory and free it."""
+    octets: bytearray = bytearray(data.size)
+    for i in range(data.size):
+        octets[i] = u8(mem.read_u8(data.ptr + i))
+    _free(data.ptr)
+    return _utf8(octets)
+
+def device_info() -> str:
+    screen: _Screen = _capture()
+    _free(screen.pixels.ptr)
+    return ("model=" + _property("ro.product.model")
+            + "\nandroid=" + _property("ro.build.version.release")
+            + "\nsdk=" + _property("ro.build.version.sdk")
+            + "\nabi=" + _property("ro.product.cpu.abi")
+            + "\nscreen=" + str(screen.width) + "x" + str(screen.height)
+            + "\nagent=" + VERSION)
+
+
+def ui_dump(region: str, mode: str, contains: str, everything: bool) -> str:
+    screen: _Screen = _capture()
+    _free(screen.pixels.ptr)
+    area: Region = parse_region(region, screen.width, screen.height)
+    path: str = _temp(".xml")
+    if not _shell("uiautomator dump " + path + " >/dev/null 2>&1") or not _shell("test -s " + path):
+        raise OSError("uiautomator dump failed (animating screen, or another UiAutomation client is connected); use screenshot")
+    xml: str = _text(_load(path))
+    header: str = "screen=" + str(screen.width) + "x" + str(screen.height) + " region=" + str(area.x) + "," + str(area.y) + "," + str(area.w) + "," + str(area.h) + "\n"
+    return header + format_nodes(parse_nodes(xml), area, mode, contains, everything)
+
+
+def _base64(data: bytearray) -> str:
+    table: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    parts: list[str] = []
+    n: int = len(data)
+    i: int = 0
+    while i < n:
+        b0: int = int(data[i])
+        b1: int = int(data[i + 1]) if i + 1 < n else 0
+        b2: int = int(data[i + 2]) if i + 2 < n else 0
+        word: int = (b0 << 16) | (b1 << 8) | b2
+        parts.append(table[word >> 18])
+        parts.append(table[(word >> 12) & 63])
+        parts.append(table[(word >> 6) & 63] if i + 1 < n else "=")
+        parts.append(table[word & 63] if i + 2 < n else "=")
+        i += 3
+    return "".join(parts)
+
+
+def _json(value: str) -> str:
+    parts: list[str] = ["\""]
+    for ch in value:
+        code: int = ord(ch)
+        if ch == "\"":
+            parts.append("\\\"")
+        elif ch == "\\":
+            parts.append("\\\\")
+        elif code == 10:
+            parts.append("\\n")
+        elif code < 32:
+            parts.append("\\u00" + "0123456789abcdef"[code >> 4] + "0123456789abcdef"[code & 15])
+        else:
+            parts.append(ch)
+    parts.append("\"")
+    return "".join(parts)
+
+
+def _text_block(text: str) -> str:
+    return "{\"type\":\"text\",\"text\":" + _json(text) + "}"
+
+
+def _tool(name: str, description: str, properties: str) -> str:
+    return "{\"name\":" + _json(name) + ",\"description\":" + _json(description) + ",\"inputSchema\":{\"type\":\"object\",\"properties\":{" + properties + "}}}"
+
+
+def _property_schema(name: str, kind: str, note: str) -> str:
+    return _json(name) + ":{\"type\":" + _json(kind) + ",\"description\":" + _json(note) + "}"
+
+
+def _tools() -> str:
+    region: str = _property_schema("region", "string", "x,y,w,h in pixels or percent, e.g. 0,0,100%,50%. Empty means the whole screen.")
+    scale: str = _property_schema("scale", "integer", "Shrink by 1..8 before sending.")
+    mode: str = _property_schema("mode", "string", "intersects (default), center or inside.")
+    contains: str = _property_schema("contains", "string", "Keep nodes whose text, desc or id contains this.")
+    every: str = _property_schema("all", "boolean", "Include unlabelled nodes.")
+    return ("{\"tools\":["
+            + _tool("device_info", "Model, Android version, ABI and screen size of the phone.", "") + ","
+            + _tool("screenshot", "PNG of the screen or of one region, cropped on the phone.", region + "," + scale) + ","
+            + _tool("ui_dump", "UI nodes of the screen or of one region, one per line with tap coordinates.", region + "," + mode + "," + contains + "," + every)
+            + "]}")
+
+
+def _call(name: str, args: JsonObject) -> str:
+    """Return the MCP content array."""
+    if name == "screenshot":
+        scale: int = args.integer("scale", 1)
+        shot: Shot = take_shot(args.text("region", ""), scale)
+        note: str = "region=" + str(shot.area.x) + "," + str(shot.area.y) + "," + str(shot.area.w) + "," + str(shot.area.h) + " screen=" + str(shot.width) + "x" + str(shot.height) + " scale=" + str(scale)
+        return "[{\"type\":\"image\",\"mimeType\":\"image/png\",\"data\":\"" + _base64(shot.png) + "\"}," + _text_block(note) + "]"
+    if name == "device_info":
+        return "[" + _text_block(device_info()) + "]"
+    if name == "ui_dump":
+        return "[" + _text_block(ui_dump(args.text("region", ""), args.text("mode", "intersects"), args.text("contains", ""), args.boolean("all", False))) + "]"
+    raise ValueError("unknown tool: " + name)
+
+
+def _reply(ident: str, key: str, body: str) -> None:
+    _say("{\"jsonrpc\":\"2.0\",\"id\":" + ident + ",\"" + key + "\":" + body + "}")
+
+
+def _handle(line: str) -> None:
+    request: JsonObject = parse_object(line)
+    if request.error_code != 0:
+        _reply("null", "error", "{\"code\":-32700,\"message\":\"parse error\"}")
+        return
+    if not request.has("id") or not request.has("method"):
+        return
+    ident: str = request.raw("id", "null")
+    method: str = request.text("method", "")
+    params: JsonObject = parse_object(request.raw("params", "{}"))
+    if method == "initialize":
+        protocol: str = params.text("protocolVersion", "2025-06-18")
+        _reply(ident, "result", "{\"protocolVersion\":" + _json(protocol) + ",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"tigr-agent\",\"version\":" + _json(VERSION) + "}}")
+    elif method == "ping":
+        _reply(ident, "result", "{}")
+    elif method == "tools/list":
+        _reply(ident, "result", _tools())
+    elif method == "tools/call":
+        try:
+            args: JsonObject = parse_object(params.raw("arguments", "{}"))
+            _reply(ident, "result", "{\"content\":" + _call(params.text("name", ""), args) + "}")
+        except (ValueError, OSError) as error:
+            _reply(ident, "result", "{\"content\":[" + _text_block(str(error)) + "],\"isError\":true}")
+    else:
+        _reply(ident, "error", "{\"code\":-32601,\"message\":\"method not found\"}")
+
+def serve() -> None:
+    chunk: int = _calloc(1, 65536)
+    line: bytearray = bytearray(0)
+    while True:
+        n: int = _read(0, chunk, 65536)
+        if n <= 0:
+            return
+        for i in range(n):
+            octet: int = mem.read_u8(chunk + i)
+            if octet == 10:
+                if len(line) > 0:
+                    _handle(_utf8(line))
+                line = bytearray(0)
+            elif octet != 13:
+                if len(line) >= 1048576:
+                    raise ValueError("request line is too long")
+                line.append(u8(octet))
+
+
+def _option(name: str, fallback: str) -> str:
+    for i in range(len(sys.argv) - 1):
+        if sys.argv[i] == name:
+            return sys.argv[i + 1]
+    return fallback
+
+
+def main() -> int:
+    command: str = sys.argv[1] if len(sys.argv) > 1 else ""
+    try:
+        if command == "--stdio":
+            serve()
+        elif command == "--version":
+            _say(VERSION)
+        elif command == "info":
+            _say(device_info())
+        elif command == "shot":
+            shot: Shot = take_shot(_option("--region", ""), int(_option("--scale", "1")))
+            out: str = _option("--out", "/data/local/tmp/tigr-shot.png")
+            _system("rm -f " + _word(out))
+            name: int = _strdup(out)
+            fd: int = int(_creat(name, 420))
+            _free(name)
+            if fd < 0:
+                raise OSError("cannot write " + out)
+            ptr: int = _calloc(1, len(shot.png))
+            _memcpy_in(ptr, shot.png, len(shot.png))
+            _emit(fd, ptr, len(shot.png))
+            _close(fd)
+            _free(ptr)
+            _say(str(shot.area.x) + "," + str(shot.area.y) + "," + str(shot.area.w) + "," + str(shot.area.h) + " " + str(len(shot.png)) + " bytes")
+        elif command == "dump":
+            _say(ui_dump(_option("--region", ""), _option("--mode", "intersects"), _option("--contains", ""), "--all" in sys.argv))
+        else:
+            _say("usage: tigr-agent --stdio | --version | info | shot | dump", 2)
+            return 2
+    except (ValueError, OSError) as error:
+        _say("tigr-agent: " + str(error), 2)
+        return 1
+    return 0
+
+
+sys.exit(main())

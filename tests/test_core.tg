@@ -1,0 +1,58 @@
+from android_mcp import Region, parse_region, parse_nodes, format_nodes, encode_png
+
+_XML: str = "<?xml version='1.0'?><hierarchy rotation=\"0\"><node index=\"0\" text=\"\" resource-id=\"\" class=\"android.widget.FrameLayout\" content-desc=\"\" clickable=\"false\" bounds=\"[0,0][100,200]\"><node index=\"0\" text=\"A &amp; B&#10;C\" resource-id=\"app:id/title\" class=\"android.widget.TextView\" content-desc=\"\" clickable=\"false\" bounds=\"[10,10][50,30]\" /><node index=\"1\" text=\"\" resource-id=\"\" class=\"android.widget.Button\" content-desc=\"OK\" clickable=\"true\" bounds=\"[10,150][90,190]\" /></node></hierarchy>"
+
+
+def check(value: bool, name: str) -> None:
+    if not value:
+        raise ValueError("failed: " + name)
+
+
+def rejects(text: str) -> bool:
+    try:
+        parse_region(text, 100, 200)
+    except ValueError:
+        return True
+    return False
+
+
+def test_region() -> None:
+    whole: Region = parse_region("", 100, 200)
+    check(whole.w == 100 and whole.h == 200, "whole screen")
+    part: Region = parse_region("10%,50,50%,500", 100, 200)
+    check(part.x == 10 and part.y == 50 and part.w == 50 and part.h == 150, "percent and clamp")
+    for bad in ["1,2,3", "a,0,1,1", "100,0,1,1", "0,0,0,5", "-1,0,5,5", "0,0,101%,5"]:
+        check(rejects(bad), "rejects " + bad)
+
+
+def test_dump() -> None:
+    nodes = parse_nodes(_XML)
+    check(len(nodes) == 3, "node count")
+    check(nodes[1].text == "A & B C", "entities")
+    top: str = format_nodes(nodes, Region(0, 0, 100, 100), "intersects", "", False)
+    check(top == "TextView \"A & B C\" id=title bounds=10,10,40,20 tap=30,20", "top region: " + top)
+    bottom: str = format_nodes(nodes, Region(0, 100, 100, 100), "center", "ok", False)
+    check(bottom == "Button desc=\"OK\" bounds=10,150,80,40 tap=50,170 clickable", "bottom region: " + bottom)
+    check(format_nodes(nodes, Region(0, 0, 40, 40), "inside", "", False) == "", "inside")
+
+
+def test_png() -> None:
+    for size in [[1, 1], [7, 3], [300, 5], [1080, 40]]:
+        width: int = size[0]
+        height: int = size[1]
+        rows: bytearray = bytearray((1 + width * 3) * height)
+        for y in range(height):
+            for x in range(width * 3):
+                rows[y * (1 + width * 3) + 1 + x] = u8((x * 7 + y // 2) & 255 if x < 90 else 200)
+        png: bytearray = encode_png(rows, width, height)
+        check(len(png) > 45 and int(png[0]) == 137 and int(png[1]) == 80, "png header")
+
+
+def main() -> None:
+    test_region()
+    test_dump()
+    test_png()
+    print("core tests passed")
+
+
+main()

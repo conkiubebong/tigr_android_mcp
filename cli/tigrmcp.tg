@@ -1,0 +1,181 @@
+"""tigrmcp: push the agent to a phone and trigger it, like scrcpy (Windows x64).
+
+    tigrmcp run  -s SERIAL                      MCP stdio server for Claude Code, Cursor, ...
+    tigrmcp info -s SERIAL
+    tigrmcp shot -s SERIAL -o FILE.png [--region x,y,w,h] [--scale N]
+    tigrmcp dump -s SERIAL [--region x,y,w,h] [--mode M] [--contains TEXT] [--all]
+
+adb is taken from TIGRMCP_ADB, the Android SDK, or PATH.
+"""
+
+import sys
+
+_ARM64: str = "/data/local/tmp/tigr-agent-arm64"
+_ARMV7: str = "/data/local/tmp/tigr-agent-armv7"
+
+@extern("C", dll="kernel32.dll")
+def GetStdHandle(which: i32) -> int: pass
+@extern("C", dll="kernel32.dll")
+def GetModuleFileNameW(module: int, path: list[u16], capacity: u32) -> u32: pass
+@extern("C", dll="kernel32.dll")
+def CreateProcessW(application: int, command: list[u16], process_attrs: int, thread_attrs: int, inherit_handles: i32, flags: u32, environment: int, directory: int, startup: list[int], info: list[int]) -> i32: pass
+@extern("C", dll="kernel32.dll")
+def WaitForSingleObject(handle: int, millis: u32) -> u32: pass
+@extern("C", dll="kernel32.dll")
+def GetExitCodeProcess(handle: int, code: list[u32]) -> i32: pass
+@extern("C", dll="kernel32.dll")
+def CloseHandle(handle: int) -> i32: pass
+
+
+@extern("C", dll="kernel32.dll")
+def GetEnvironmentVariableW(name: list[u16], buf: list[u16], size: u32) -> u32: pass
+@extern("C", dll="kernel32.dll")
+def GetFileAttributesW(path: list[u16]) -> u32: pass
+
+
+def _env(name: str) -> str:
+    value: list[u16] = []
+    value.resize(32768)
+    n: int = int(GetEnvironmentVariableW(name.encode_utf16z(), value, u32(32768)))
+    return value.decode_utf16(n) if n > 0 and n < 32768 else ""
+
+
+def _exists(path: str) -> bool:
+    return int(GetFileAttributesW(path.encode_utf16z())) != 4294967295
+
+
+def _quote(value: str) -> str:
+    """One argument under the Microsoft C runtime rules."""
+    if value != "" and value.find(" ") < 0 and value.find("\t") < 0 and value.find("\"") < 0:
+        return value
+    out: str = "\""
+    slashes: int = 0
+    for ch in value:
+        if ch == "\\":
+            slashes += 1
+            continue
+        if ch == "\"":
+            out += "\\" * (slashes * 2 + 1)
+        else:
+            out += "\\" * slashes
+        slashes = 0
+        out += ch
+    return out + "\\" * (slashes * 2) + "\""
+
+
+def _device_quote(value: str) -> str:
+    """One word for the phone's shell."""
+    return "'" + value.replace("'", "'\\''") + "'"
+
+
+def _run(args: list[str], quiet: bool = False) -> int:
+    """Run a program on this console. `quiet` sends its stdout to stderr, keeping MCP stdout clean."""
+    words: list[str] = []
+    for arg in args:
+        words.append(_quote(arg))
+    command: list[u16] = " ".join(words).encode_utf16z()
+    stdin: int = GetStdHandle(i32(-10))
+    stdout: int = GetStdHandle(i32(-12 if quiet else -11))
+    stderr: int = GetStdHandle(i32(-12))
+    startup: list[int] = [104, 0, 0, 0, 0, 0, 0, 1099511627776, 0, 0, stdin, stdout, stderr]
+    info: list[int] = [0, 0, 0]
+    if CreateProcessW(0, command, 0, 0, i32(1), u32(0), 0, 0, startup, info) == i32(0):
+        raise OSError("cannot start " + args[0])
+    WaitForSingleObject(info[0], u32(4294967295))
+    code: list[u32] = [u32(0)]
+    GetExitCodeProcess(info[0], code)
+    CloseHandle(info[1])
+    CloseHandle(info[0])
+    return int(code[0])
+
+
+def _adb_path() -> str:
+    explicit: str = _env("TIGRMCP_ADB")
+    if explicit != "":
+        return explicit
+    for root in [_env("ANDROID_HOME"), _env("LOCALAPPDATA") + "\\Android\\Sdk"]:
+        candidate: str = root + "\\platform-tools\\adb.exe"
+        if _exists(candidate):
+            return candidate
+    return "adb.exe"
+
+
+def _agent_folder() -> str:
+    explicit: str = _env("TIGRMCP_AGENTS")
+    if explicit != "":
+        return explicit
+    path: list[u16] = []
+    path.resize(32768)
+    n: int = int(GetModuleFileNameW(0, path, u32(32768)))
+    own: str = path.decode_utf16(n)
+    return own[0:own.rfind("\\")]
+
+
+def _push(adb: str, serial: str) -> None:
+    """Copy the agents that are newer than the ones on the phone."""
+    found: int = 0
+    for target in [_ARM64, _ARMV7]:
+        local: str = _agent_folder() + "\\" + target[target.rfind("/") + 1:len(target)]
+        if not _exists(local):
+            continue
+        found += 1
+        if _run([adb, "-s", serial, "push", "--sync", local, target], True) != 0:
+            raise OSError("adb push failed")
+    if found == 0:
+        raise OSError("no tigr-agent-* file next to tigrmcp.exe (or in TIGRMCP_AGENTS)")
+
+
+def _remote(arguments: str) -> str:
+    """Shell line that starts the agent matching the phone's ABI."""
+    return ("case $(getprop ro.product.cpu.abi) in arm64*) a=" + _ARM64 + " ;; *) a=" + _ARMV7
+            + " ;; esac; chmod 755 $a; exec $a " + arguments)
+
+
+def _option(name: str, fallback: str) -> str:
+    for i in range(len(sys.argv) - 1):
+        if sys.argv[i] == name:
+            return sys.argv[i + 1]
+    return fallback
+
+
+def _usage() -> int:
+    eprint("usage: tigrmcp run|info|shot|dump -s SERIAL [-o FILE] [--region x,y,w,h] [--scale N] [--mode M] [--contains TEXT] [--all]")
+    return 2
+
+
+def main() -> int:
+    command: str = sys.argv[1] if len(sys.argv) > 1 else ""
+    serial: str = _option("-s", _env("ANDROID_SERIAL"))
+    if command not in ["run", "info", "shot", "dump"] or serial == "":
+        return _usage()
+    try:
+        adb: str = _adb_path()
+        _push(adb, serial)
+        base: list[str] = [adb, "-s", serial, "shell", "-T"]
+        if command == "run":
+            return _run(base + [_remote("--stdio")])
+        if command == "info":
+            return _run(base + [_remote("info")])
+        region: str = _option("--region", "")
+        extra: str = " --region " + _device_quote(region) if region != "" else ""
+        if command == "dump":
+            extra += " --mode " + _device_quote(_option("--mode", "intersects"))
+            contains: str = _option("--contains", "")
+            if contains != "":
+                extra += " --contains " + _device_quote(contains)
+            if "--all" in sys.argv:
+                extra += " --all"
+            return _run(base + [_remote("dump" + extra)])
+        output: str = _option("-o", "shot.png")
+        remote_png: str = "/data/local/tmp/tigr-shot.png"
+        extra += " --scale " + _device_quote(_option("--scale", "1")) + " --out " + remote_png
+        code: int = _run(base + [_remote("shot" + extra)])
+        if code != 0:
+            return code
+        return _run([adb, "-s", serial, "pull", remote_png, output])
+    except OSError as error:
+        eprint("tigrmcp: " + str(error))
+        return 1
+
+
+sys.exit(main())

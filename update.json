@@ -1,0 +1,28 @@
+{
+  "name": "tigr_android_mcp",
+  "description": "MCP server on the Android phone, in Tigr, with a PC launcher: region screenshots and region UI dumps.",
+  "summary": "tigr-agent runs on the phone as the shell user and serves MCP over adb (device_info, screenshot and ui_dump limited to a region); tigrmcp pushes and triggers it. The importable core parses regions and uiautomator XML and writes PNG.",
+  "domain": "android-device",
+  "use_when": "Let an AI agent or a script look at an Android phone over adb and read only the screen region it needs.",
+  "keywords": [
+    "android",
+    "mcp",
+    "adb",
+    "screenshot",
+    "region",
+    "uiautomator",
+    "ui dump",
+    "automation",
+    "agent",
+    "png"
+  ],
+  "latest": "",
+  "versions": {},
+  "imports": [
+    "android_mcp"
+  ],
+  "verified_targets": [
+    "windows-x64",
+    "android-arm64"
+  ]
+}

@@ -1,0 +1,50 @@
+# A push checks the layout and runs tests/run_tests.ps1. A tag vX.Y.Z also publishes the module ZIP,
+# then attaches the built programs to that release.
+name: release
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+
+permissions:
+  contents: write
+
+jobs:
+  module:
+    uses: conkiubebong/Tigr/.github/workflows/module-release.yml@main
+    with:
+      daomai-release: v0.2.37
+
+  binaries:
+    needs: module
+    runs-on: windows-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Get DaoMai and tigr_json
+        shell: pwsh
+        run: |
+          gh release download v0.2.37 --repo conkiubebong/Tigr --pattern '*-windows-x64-embeddable.zip' --dir "$env:RUNNER_TEMP/dm"
+          Expand-Archive (Get-ChildItem "$env:RUNNER_TEMP/dm/*.zip")[0].FullName "$env:RUNNER_TEMP/dm/x"
+          "$env:RUNNER_TEMP/dm/x" >> $env:GITHUB_PATH
+          git clone --depth 1 --branch v0.4.4 https://github.com/conkiubebong/tigr_json.git "$env:RUNNER_TEMP/tigr_json"
+          "TIGR_JSON=$env:RUNNER_TEMP/tigr_json" >> $env:GITHUB_ENV
+      - name: Build tigrmcp and the agents
+        shell: pwsh
+        run: ./tools/build.ps1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tigrmcp
+          path: work/dist/*
+          if-no-files-found: error
+      - name: Attach to the release
+        if: github.ref_type == 'tag'
+        shell: pwsh
+        run: |
+          $zip = "tigrmcp-${{ github.ref_name }}-windows-x64.zip"
+          Compress-Archive work/dist/* $zip
+          "$((Get-FileHash $zip -Algorithm SHA256).Hash.ToLower())  $zip" | Set-Content "$zip.sha256"
+          gh release upload "${{ github.ref_name }}" $zip "$zip.sha256" --clobber

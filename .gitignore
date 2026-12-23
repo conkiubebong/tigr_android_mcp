@@ -1,0 +1,7 @@
+work/
+modules/
+planning/
+PLAN.md
+__tgcache__/
+*.exe
+*.zip

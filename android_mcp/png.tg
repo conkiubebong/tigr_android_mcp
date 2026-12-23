@@ -1,0 +1,174 @@
+"""PNG writer for screen pixels: RGB8, one fixed-Huffman deflate block.
+
+Screens are mostly flat, so matching only the previous pixel and the row above
+compresses well at a fraction of the cost of a general compressor.
+"""
+
+_LEN_BASE: list[int] = [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258]
+_LEN_EXTRA: list[int] = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0]
+_DIST_BASE: list[int] = [1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577]
+_DIST_EXTRA: list[int] = [0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13]
+
+
+class _Bits:
+    out: bytearray
+    acc: int
+    count: int
+
+    def __init__(self) -> None:
+        self.out = bytearray(0)
+        self.acc = 0
+        self.count = 0
+
+    def put(self, value: int, size: int) -> None:
+        self.acc |= value << self.count
+        self.count += size
+        while self.count >= 8:
+            self.out.append(u8(self.acc & 255))
+            self.acc >>= 8
+            self.count -= 8
+
+
+def _reverse(code: int, size: int) -> int:
+    out: int = 0
+    for i in range(size):
+        out = (out << 1) | ((code >> i) & 1)
+    return out
+
+
+def _symbol(symbol: int) -> list[int]:
+    """Fixed-Huffman code of a literal/length symbol, bit-reversed, with its size."""
+    if symbol < 144:
+        return [_reverse(48 + symbol, 8), 8]
+    if symbol < 256:
+        return [_reverse(400 + symbol - 144, 9), 9]
+    if symbol < 280:
+        return [_reverse(symbol - 256, 7), 7]
+    return [_reverse(192 + symbol - 280, 8), 8]
+
+
+def _deflate(data: bytearray, stride: int) -> bytearray:
+    bits: _Bits = _Bits()
+    bits.put(1, 1)
+    bits.put(1, 2)
+    codes: list[int] = []
+    sizes: list[int] = []
+    for symbol in range(286):
+        pair: list[int] = _symbol(symbol)
+        codes.append(pair[0])
+        sizes.append(pair[1])
+    distances: list[int] = [3, stride] if stride <= 32768 else [3]
+    dist_codes: list[int] = []
+    for distance in distances:
+        index: int = 29
+        while _DIST_BASE[index] > distance:
+            index -= 1
+        dist_codes.append(index)
+    n: int = len(data)
+    i: int = 0
+    while i < n:
+        best: int = 0
+        which: int = 0
+        limit: int = min(258, n - i)
+        for k in range(len(distances)):
+            back: int = distances[k]
+            if i < back:
+                continue
+            length: int = 0
+            while length < limit and data[i + length] == data[i + length - back]:
+                length += 1
+            if length > best:
+                best = length
+                which = k
+        if best < 3:
+            literal: int = int(data[i])
+            bits.put(codes[literal], sizes[literal])
+            i += 1
+            continue
+        code: int = 28
+        while _LEN_BASE[code] > best:
+            code -= 1
+        bits.put(codes[257 + code], sizes[257 + code])
+        bits.put(best - _LEN_BASE[code], _LEN_EXTRA[code])
+        d: int = dist_codes[which]
+        bits.put(_reverse(d, 5), 5)
+        bits.put(distances[which] - _DIST_BASE[d], _DIST_EXTRA[d])
+        i += best
+    bits.put(codes[256], sizes[256])
+    if bits.count > 0:
+        bits.put(0, 8 - bits.count)
+    # Copy before returning: handing out the field of a dropped object gives a freed
+    # buffer in android-arm64 builds (DaoMai 0.2.37).
+    packed: bytearray = bytearray(len(bits.out))
+    for j in range(len(packed)):
+        packed[j] = bits.out[j]
+    return packed
+
+
+def _crc_table() -> list[int]:
+    table: list[int] = []
+    for i in range(256):
+        c: int = i
+        for k in range(8):
+            c = 3988292384 ^ (c >> 1) if (c & 1) != 0 else c >> 1
+        table.append(c)
+    return table
+
+
+def _be32(out: bytearray, value: int) -> None:
+    for shift in [24, 16, 8, 0]:
+        out.append(u8((value >> shift) & 255))
+
+
+def _chunk(out: bytearray, table: list[int], name: str, body: bytearray) -> None:
+    _be32(out, len(body))
+    crc: int = 4294967295
+    for ch in name:
+        out.append(u8(ord(ch)))
+        crc = table[(crc ^ ord(ch)) & 255] ^ (crc >> 8)
+    for i in range(len(body)):
+        out.append(body[i])
+        crc = table[(crc ^ int(body[i])) & 255] ^ (crc >> 8)
+    _be32(out, crc ^ 4294967295)
+
+
+def _adler32(data: bytearray) -> int:
+    a: int = 1
+    b: int = 0
+    pending: int = 0
+    for i in range(len(data)):
+        a += int(data[i])
+        b += a
+        pending += 1
+        if pending == 5000:
+            a %= 65521
+            b %= 65521
+            pending = 0
+    return ((b % 65521) << 16) | (a % 65521)
+
+
+def encode_png(rows: bytearray, width: int, height: int) -> bytearray:
+    """`rows` holds `height` rows of one filter byte (0) followed by width*3 RGB bytes."""
+    stride: int = 1 + width * 3
+    if width <= 0 or height <= 0 or len(rows) != stride * height:
+        raise ValueError("png: buffer does not match the size")
+    table: list[int] = _crc_table()
+    out: bytearray = bytearray(0)
+    for octet in [137, 80, 78, 71, 13, 10, 26, 10]:
+        out.append(u8(octet))
+    header: bytearray = bytearray(0)
+    _be32(header, width)
+    _be32(header, height)
+    for octet in [8, 2, 0, 0, 0]:
+        header.append(u8(octet))
+    _chunk(out, table, "IHDR", header)
+    body: bytearray = bytearray(0)
+    body.append(u8(120))
+    body.append(u8(1))
+    packed: bytearray = _deflate(rows, stride)
+    for i in range(len(packed)):
+        body.append(packed[i])
+    _be32(body, _adler32(rows))
+    _chunk(out, table, "IDAT", body)
+    _chunk(out, table, "IEND", bytearray(0))
+    return out
