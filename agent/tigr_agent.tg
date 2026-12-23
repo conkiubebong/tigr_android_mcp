@@ -19,7 +19,7 @@ from agent.input import tap, swipe, long_press, key_event, type_text
 from agent.http import serve_http
 from tigr_json import JsonObject, parse_object
 
-VERSION: str = "0.1.0"
+VERSION: str = "0.1.1"
 
 
 def _utf8(data: bytearray) -> str:
@@ -80,7 +80,8 @@ def ui_dump(region: str, mode: str, contains: str, everything: bool) -> str:
         raise OSError("uiautomator dump failed (animating screen, or another UiAutomation client is connected); use screenshot or find_image")
     xml: str = _file_text(path)
     header: str = "screen=" + str(size[0]) + "x" + str(size[1]) + " region=" + str(area.x) + "," + str(area.y) + "," + str(area.w) + "," + str(area.h) + "\n"
-    return header + format_nodes(parse_nodes(xml), area, mode, contains, everything)
+    # join, not `+`: the reply is walked char by char and `+` results are slow to walk.
+    return "".join([header, format_nodes(parse_nodes(xml), area, mode, contains, everything)])
 
 
 def wait_screen(mode: str, region: str, stable_ms: int, timeout_ms: int) -> str:

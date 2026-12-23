@@ -7,7 +7,7 @@ One client at a time; every response closes the connection. No SSE: GET answers 
 """
 
 import mem
-from agent.libc import c_mmap, c_clock_gettime, c_close
+from agent.libc import c_mmap, c_clock_gettime, c_close, utf8_bytes
 from android_mcp.httpreq import HttpRequest, MAX_HEAD, token_ok, parse_ipv4, find_head_end, parse_head, check_request, body_line, encode_utf8, response_head
 
 DEFAULT_BIND: str = "127.0.0.1"
@@ -152,7 +152,7 @@ def _exchange(s: int, fd: int, token: str, handle: Callable[[str], str]) -> None
     if reply == "":
         _answer(s, fd, 202, bytearray(0))
     else:
-        _answer(s, fd, 200, encode_utf8(reply))
+        _answer(s, fd, 200, utf8_bytes(reply))
 
 
 def _finish(s: int, fd: int) -> None:

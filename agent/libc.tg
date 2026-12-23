@@ -8,7 +8,6 @@ Rules for DaoMai 0.2.37 on Android:
 """
 
 import mem
-from android_mcp.httpreq import encode_utf8
 
 @extern("C", dll="libc.so", name="system")
 def c_system(command: str) -> i32: pass
@@ -16,6 +15,8 @@ def c_system(command: str) -> i32: pass
 def c_strdup(text: str) -> usize: pass
 @extern("C", dll="libc.so", name="strlen")
 def c_strlen(text: str) -> usize: pass
+@extern("C", dll="libc.so", name="strnlen")
+def c_strnlen(data: usize, limit: usize) -> usize: pass
 @extern("C", dll="libc.so", name="free")
 def c_free(data: usize) -> None: pass
 @extern("C", dll="libc.so", name="open")
@@ -46,6 +47,15 @@ def c_clock_gettime(clock: i32, out: usize) -> i32: pass
 _CAPACITY: int = 50331648
 
 
+def cstr(text: str) -> str:
+    """`text` with its own terminator, for every `str` passed to C.
+
+    DaoMai 0.2.37 on Android leaves some strings unterminated (seen only at lengths that are
+    multiples of 16), so C would read whatever follows them.
+    """
+    return "".join([text, chr(0)])
+
+
 def alloc(size: int) -> int:
     """Zeroed memory whose address fits `int`."""
     address: int = int(c_mmap(usize(0), usize(size), i32(3), i32(34), i32(-1), usize(0)))
@@ -59,7 +69,7 @@ def release(address: int, size: int) -> None:
 
 
 def shell(command: str) -> bool:
-    return int(c_system(command)) == 0
+    return int(c_system(cstr(command))) == 0
 
 
 def quote(value: str) -> str:
@@ -100,7 +110,7 @@ class Buffer:
 
 def load_file(path: str, remove: bool = False) -> Buffer:
     """Read a whole file into mapped memory; with `remove`, unlink it at once."""
-    name: usize = c_strdup(path)
+    name: usize = c_strdup(cstr(path))
     fd: i32 = c_open(name, i32(0))
     c_free(name)
     if remove:
@@ -132,13 +142,28 @@ def write_all(fd: int, data: bytearray) -> None:
     release(address, count + 1)
 
 
+def utf8_bytes(text: str) -> bytearray:
+    """UTF-8 of `text` up to its first NUL, in linear time.
+
+    Walking a string built with `+` costs O(n^2) in DaoMai 0.2.37, which made a full
+    screenshot reply take minutes, so the bytes are taken from a C copy instead.
+    """
+    copy: usize = c_strdup(cstr(text))
+    count: int = int(c_strnlen(copy, usize(_CAPACITY)))
+    data: bytearray = bytearray(count)
+    if count > 0:
+        c_load(data, copy, usize(count))
+    c_free(copy)
+    return data
+
+
 def write_text(fd: int, text: str) -> None:
-    write_all(fd, encode_utf8(text + "\n"))
+    write_all(fd, utf8_bytes(text + "\n"))
 
 
 def write_file(path: str, data: bytearray) -> None:
     shell("rm -f " + quote(path))
-    name: usize = c_strdup(path)
+    name: usize = c_strdup(cstr(path))
     fd: i32 = c_creat(name, i32(420))
     c_free(name)
     if int(fd) < 0:

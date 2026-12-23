@@ -70,12 +70,17 @@ def _unescape(value: str) -> str:
 
 
 def _attribute(tag: str, name: str) -> str:
-    key: str = " " + name + "=\""
+    # A value holding a double quote is written between single quotes.
+    key: str = " " + name + "="
     start: int = tag.find(key)
     if start < 0:
         return ""
     start += len(key)
-    end: int = tag.find("\"", start)
+    mark: str = tag[start:start + 1]
+    if mark != "\"" and mark != "'":
+        return ""
+    start += 1
+    end: int = tag.find(mark, start)
     if end < 0:
         return ""
     return _unescape(tag[start:end])

@@ -34,6 +34,9 @@ def test_dump() -> None:
     bottom: str = format_nodes(nodes, Region(0, 100, 100, 100), "center", "ok", False)
     check(bottom == "Button desc=\"OK\" bounds=10,150,80,40 tap=50,170 clickable", "bottom region: " + bottom)
     check(format_nodes(nodes, Region(0, 0, 40, 40), "inside", "", False) == "", "inside")
+    # uiautomator switches to single quotes when the value holds a double quote.
+    quoted = parse_nodes("<node text='a\"b' class=\"x.EditText\" content-desc='say \"hi\"' bounds=\"[0,0][10,10]\" />")
+    check(quoted[0].text == "a\"b" and quoted[0].desc == "say \"hi\"", "single-quoted attributes")
 
 
 def test_png() -> None:

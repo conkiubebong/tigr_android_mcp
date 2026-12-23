@@ -5,13 +5,13 @@ was sent) or OSError (the command failed). Coordinates are screen pixels.
 """
 
 from android_mcp.inputargs import tap_command, swipe_command, long_press_command, key_command, key_name, text_commands
-from agent.libc import c_system
+from agent.libc import c_system, cstr
 
 
 
 def _run(command: str) -> None:
     # The redirects keep the child off the MCP stdin and stdout streams.
-    status: int = int(c_system(command + " </dev/null >/dev/null 2>&1"))
+    status: int = int(c_system(cstr(command + " </dev/null >/dev/null 2>&1")))
     if status != 0:
         raise OSError("input command failed (wait status " + str(status) + ")")
 
