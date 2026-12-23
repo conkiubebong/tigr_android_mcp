@@ -55,18 +55,16 @@ class Shot:
         self.height = height
 
 
-def take_shot(region: str, scale: int) -> Shot:
-    if scale < 1 or scale > 8:
-        raise ValueError("scale must be 1..8")
-    frame: Frame = capture()
-    area: Region = parse_region(region, frame.width, frame.height)
-    width: int = max(1, area.w // scale)
-    height: int = max(1, area.h // scale)
-    rows: bytearray = bytearray((1 + width * 3) * height)
+def _rgb(frame: Frame, area: Region, scale: int, width: int, height: int, filter_byte: int) -> bytearray:
+    """Every `scale`-th pixel of `area` as RGB rows, each led by `filter_byte` zero bytes.
+
+    A plain loop: passing a large bytearray to memcpy is several times slower in DaoMai 0.2.37.
+    """
+    rows: bytearray = bytearray((filter_byte + width * 3) * height)
     at: int = 0
     base: int = frame.raw.address + frame.offset
     for y in range(height):
-        at += 1
+        at += filter_byte
         source: int = base + ((area.y + y * scale) * frame.width + area.x) * 4
         for x in range(width):
             pixel: int = mem.read_u32(source + x * scale * 4)
@@ -74,6 +72,35 @@ def take_shot(region: str, scale: int) -> Shot:
             rows[at + 1] = u8((pixel >> 8) & 255)
             rows[at + 2] = u8((pixel >> 16) & 255)
             at += 3
+    return rows
+
+
+def _native_png() -> Shot:
+    """The whole screen as Android encodes it: faster and smaller than encoding here."""
+    path: str = temp_path(".png")
+    if not shell("screencap -p > " + path + " 2>/dev/null"):
+        shell("rm -f " + path)
+        raise OSError("screencap failed")
+    data: Buffer = load_file(path, True)
+    png: bytearray = data.copy()
+    data.free()
+    if len(png) < 24 or int(png[0]) != 137 or int(png[1]) != 80:
+        raise OSError("unsupported screencap output")
+    width: int = (int(png[16]) << 24) | (int(png[17]) << 16) | (int(png[18]) << 8) | int(png[19])
+    height: int = (int(png[20]) << 24) | (int(png[21]) << 16) | (int(png[22]) << 8) | int(png[23])
+    return Shot(png, Region(0, 0, width, height), width, height)
+
+
+def take_shot(region: str, scale: int) -> Shot:
+    if scale < 1 or scale > 8:
+        raise ValueError("scale must be 1..8")
+    if region.strip() == "" and scale == 1:
+        return _native_png()
+    frame: Frame = capture()
+    area: Region = parse_region(region, frame.width, frame.height)
+    width: int = max(1, area.w // scale)
+    height: int = max(1, area.h // scale)
+    rows: bytearray = _rgb(frame, area, scale, width, height, 1)
     frame.raw.free()
     return Shot(encode_png(rows, width, height), area, frame.width, frame.height)
 
@@ -104,19 +131,28 @@ def load_template(name: str) -> Picture:
     return read_png(octets)
 
 
-def _search(picture: Picture, region: str, tolerance: int, limit: int) -> str:
-    """Match lines, or "" when the template is not on the screen."""
+def locate(picture: Picture, region: str, tolerance: int, limit: int) -> list[Match]:
+    """One capture, one search."""
     frame: Frame = capture()
     area: Region = parse_region(region, frame.width, frame.height)
-    everything: bytearray = frame.raw.copy()
-    pixels: bytearray = everything[frame.offset:len(everything)]
+    # Only the region is converted and searched; matches are moved back to screen pixels.
+    pixels: bytearray = _rgb(frame, area, 1, area.w, area.h, 0)
     frame.raw.free()
-    found: list[Match] = find_matches(pixels, frame.width, frame.height, 4, picture.pixels, picture.width, picture.height, area, tolerance, limit)
-    lines: list[str] = []
+    found: list[Match] = find_matches(pixels, area.w, area.h, 3, picture.pixels, picture.width, picture.height, Region(0, 0, area.w, area.h), tolerance, limit)
     for item in found:
+        item.x += area.x
+        item.y += area.y
+        item.cx += area.x
+        item.cy += area.y
+    return found
+
+
+def _search(picture: Picture, region: str, tolerance: int, limit: int) -> str:
+    """Match lines, or "" when the template is not on the screen."""
+    lines: list[str] = []
+    for item in locate(picture, region, tolerance, limit):
         lines.append("tap=" + str(item.cx) + "," + str(item.cy) + " bounds=" + str(item.x) + "," + str(item.y) + "," + str(picture.width) + "," + str(picture.height) + " score=" + str(item.score))
     return "\n".join(lines)
-
 
 def find_image(picture: Picture, region: str, tolerance: int, limit: int, timeout_ms: int) -> str:
     """Search once, or again until it appears when `timeout_ms` is set."""

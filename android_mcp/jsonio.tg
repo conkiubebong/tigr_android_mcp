@@ -1,0 +1,311 @@
+"""A small JSON reader and writer that stays linear on large input.
+
+It reads bytes, not a `str`: DaoMai 0.2.37 makes indexing some strings cost O(n), which turned
+a 100 KB request into ten seconds. Every `str` built here comes from `join`, which stays fast.
+
+    value = parse_json(data)          raises ValueError on anything that is not one JSON value
+    value.get("name").text            a missing key gives a value of kind "z"
+"""
+
+_MAX_DEPTH: int = 32
+
+
+class Json:
+    kind: str          # "o" object, "a" array, "s" string, "n" number, "b" boolean, "z" null
+    text: str          # the string, or the number as written
+    flag: bool
+    keys: list[str]    # objects only, in order, parallel to items
+    items: list[Json]
+
+    def __init__(self, kind: str) -> None:
+        self.kind = kind
+        self.text = ""
+        self.flag = False
+        self.keys = []
+        self.items = []
+
+    def has(self, key: str) -> bool:
+        return self.get(key).kind != "z"
+
+    def get(self, key: str) -> Json:
+        for i in range(len(self.keys)):
+            if self.keys[i] == key:
+                return self.items[i]
+        return Json("z")
+
+    def string(self, key: str, fallback: str) -> str:
+        value: Json = self.get(key)
+        if value.kind == "z":
+            return fallback
+        if value.kind != "s":
+            raise ValueError(key + " must be a string")
+        return value.text
+
+    def number(self, key: str, fallback: float) -> float:
+        value: Json = self.get(key)
+        if value.kind == "z":
+            return fallback
+        if value.kind != "n":
+            raise ValueError(key + " must be a number")
+        return float(value.text)
+
+    def integer(self, key: str, fallback: int) -> int:
+        value: Json = self.get(key)
+        if value.kind == "z":
+            return fallback
+        if value.kind != "n":
+            raise ValueError(key + " must be an integer")
+        return _integer(value.text, key)
+
+    def boolean(self, key: str, fallback: bool) -> bool:
+        value: Json = self.get(key)
+        if value.kind == "z":
+            return fallback
+        if value.kind != "b":
+            raise ValueError(key + " must be true or false")
+        return value.flag
+
+
+def _integer(text: str, key: str) -> int:
+    negative: bool = text.startswith("-")
+    value: int = 0
+    digits: int = 0
+    for ch in text:
+        if ch == "-" and digits == 0:
+            continue
+        if ch < "0" or ch > "9" or digits >= 12:
+            raise ValueError(key + " must be an integer")
+        value = value * 10 + (ord(ch) - ord("0"))
+        digits += 1
+    return 0 - value if negative else value
+
+
+class _Reader:
+    data: bytearray
+    at: int
+    size: int
+
+    def __init__(self, data: bytearray) -> None:
+        self.data = data
+        self.at = 0
+        self.size = len(data)
+
+    def peek(self) -> int:
+        """The next byte after whitespace, or -1 at the end."""
+        while self.at < self.size:
+            octet: int = int(self.data[self.at])
+            if octet != 32 and octet != 9 and octet != 10 and octet != 13:
+                return octet
+            self.at += 1
+        return -1
+
+    def expect(self, octet: int) -> None:
+        if self.peek() != octet:
+            raise ValueError("bad JSON at byte " + str(self.at))
+        self.at += 1
+
+
+def _hex4(reader: _Reader) -> int:
+    value: int = 0
+    for i in range(4):
+        if reader.at >= reader.size:
+            raise ValueError("bad JSON escape")
+        octet: int = int(reader.data[reader.at])
+        reader.at += 1
+        if octet >= 48 and octet <= 57:
+            value = value * 16 + octet - 48
+        elif octet >= 65 and octet <= 70:
+            value = value * 16 + octet - 55
+        elif octet >= 97 and octet <= 102:
+            value = value * 16 + octet - 87
+        else:
+            raise ValueError("bad JSON escape")
+    return value
+
+
+def _escape(reader: _Reader) -> str:
+    if reader.at >= reader.size:
+        raise ValueError("bad JSON escape")
+    octet: int = int(reader.data[reader.at])
+    reader.at += 1
+    if octet == 110:
+        return "\n"
+    if octet == 116:
+        return "\t"
+    if octet == 114:
+        return "\r"
+    if octet == 98:
+        return chr(8)
+    if octet == 102:
+        return chr(12)
+    if octet == 34 or octet == 92 or octet == 47:
+        return chr(octet)
+    if octet != 117:
+        raise ValueError("bad JSON escape")
+    code: int = _hex4(reader)
+    if code >= 55296 and code <= 56319:
+        if reader.at + 6 > reader.size or int(reader.data[reader.at]) != 92 or int(reader.data[reader.at + 1]) != 117:
+            raise ValueError("bad JSON surrogate")
+        reader.at += 2
+        low: int = _hex4(reader)
+        if low < 56320 or low > 57343:
+            raise ValueError("bad JSON surrogate")
+        return chr(65536 + (code - 55296) * 1024 + low - 56320)
+    if code >= 56320 and code <= 57343:
+        raise ValueError("bad JSON surrogate")
+    return chr(code)
+
+
+def _string(reader: _Reader) -> str:
+    reader.expect(34)
+    parts: list[str] = []
+    while reader.at < reader.size:
+        first: int = int(reader.data[reader.at])
+        reader.at += 1
+        if first == 34:
+            return "".join(parts)
+        if first == 92:
+            parts.append(_escape(reader))
+        elif first < 32:
+            raise ValueError("bad JSON: control character in a string")
+        elif first < 128:
+            parts.append(chr(first))
+        else:
+            extra: int = 3 if first >= 240 else (2 if first >= 224 else 1)
+            if first < 194 or first > 244 or reader.at + extra > reader.size:
+                raise ValueError("bad UTF-8")
+            code: int = first & (63 >> extra)
+            for k in range(extra):
+                next_octet: int = int(reader.data[reader.at])
+                if next_octet < 128 or next_octet > 191:
+                    raise ValueError("bad UTF-8")
+                code = (code << 6) | (next_octet & 63)
+                reader.at += 1
+            parts.append(chr(code))
+    raise ValueError("bad JSON: unterminated string")
+
+
+def _digits(reader: _Reader, parts: list[str]) -> int:
+    count: int = 0
+    while reader.at < reader.size:
+        octet: int = int(reader.data[reader.at])
+        if octet < 48 or octet > 57:
+            break
+        parts.append(chr(octet))
+        reader.at += 1
+        count += 1
+    return count
+
+
+def _take(reader: _Reader, choices: str, parts: list[str]) -> bool:
+    if reader.at < reader.size and choices.find(chr(int(reader.data[reader.at]))) >= 0:
+        parts.append(chr(int(reader.data[reader.at])))
+        reader.at += 1
+        return True
+    return False
+
+
+def _number_token(reader: _Reader) -> str:
+    parts: list[str] = []
+    _take(reader, "-", parts)
+    start: int = reader.at
+    count: int = _digits(reader, parts)
+    if count == 0 or (count > 1 and int(reader.data[start]) == 48):
+        raise ValueError("bad JSON number at byte " + str(start))
+    if _take(reader, ".", parts) and _digits(reader, parts) == 0:
+        raise ValueError("bad JSON number at byte " + str(start))
+    if _take(reader, "eE", parts):
+        _take(reader, "+-", parts)
+        if _digits(reader, parts) == 0:
+            raise ValueError("bad JSON number at byte " + str(start))
+    if len(parts) > 32:
+        raise ValueError("bad JSON number: too long")
+    return "".join(parts)
+
+
+def _word(reader: _Reader, word: str) -> None:
+    for ch in word:
+        if reader.at >= reader.size or int(reader.data[reader.at]) != ord(ch):
+            raise ValueError("bad JSON at byte " + str(reader.at))
+        reader.at += 1
+
+
+def _value(reader: _Reader, depth: int) -> Json:
+    if depth > _MAX_DEPTH:
+        raise ValueError("JSON is nested too deeply")
+    head: int = reader.peek()
+    if head == 123:
+        reader.at += 1
+        node: Json = Json("o")
+        if reader.peek() == 125:
+            reader.at += 1
+            return node
+        while True:
+            key: str = _string(reader)
+            reader.expect(58)
+            node.keys.append(key)
+            node.items.append(_value(reader, depth + 1))
+            if reader.peek() != 44:
+                break
+            reader.at += 1
+        reader.expect(125)
+        return node
+    if head == 91:
+        reader.at += 1
+        array: Json = Json("a")
+        if reader.peek() == 93:
+            reader.at += 1
+            return array
+        while True:
+            array.items.append(_value(reader, depth + 1))
+            if reader.peek() != 44:
+                break
+            reader.at += 1
+        reader.expect(93)
+        return array
+    if head == 34:
+        text: Json = Json("s")
+        text.text = _string(reader)
+        return text
+    if head == 116:
+        _word(reader, "true")
+        yes: Json = Json("b")
+        yes.flag = True
+        return yes
+    if head == 102:
+        _word(reader, "false")
+        return Json("b")
+    if head == 110:
+        _word(reader, "null")
+        return Json("z")
+    number: Json = Json("n")
+    number.text = _number_token(reader)
+    return number
+
+
+def parse_json(data: bytearray) -> Json:
+    reader: _Reader = _Reader(data)
+    value: Json = _value(reader, 0)
+    if reader.peek() != -1:
+        raise ValueError("bad JSON: text after the value")
+    return value
+
+
+def quote_json(value: str) -> str:
+    """`value` as a JSON string literal."""
+    hexes: str = "0123456789abcdef"
+    parts: list[str] = ["\""]
+    for ch in value:
+        code: int = ord(ch)
+        if code == 34:
+            parts.append("\\\"")
+        elif code == 92:
+            parts.append("\\\\")
+        elif code == 10:
+            parts.append("\\n")
+        elif code < 32:
+            parts.append("\\u00" + hexes[code >> 4] + hexes[code & 15])
+        else:
+            parts.append(ch)
+    parts.append("\"")
+    return "".join(parts)

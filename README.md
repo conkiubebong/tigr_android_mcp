@@ -1,19 +1,35 @@
 # tigr_android_mcp
 
 An MCP server that runs on the Android phone, written in Tigr, with a small PC launcher
-(`tigrmcp`) that pushes and triggers it, in the way scrcpy does. Screenshots and UI dumps can be
-limited to one region; cropping happens on the phone.
+(`tigrmcp`) that pushes and triggers it, in the way scrcpy does. It looks at the screen, finds
+elements and images, and touches the phone through a virtual multi-touch screen.
 
-No third-party `.so`, `.dex` or `.apk`. The agent uses libc and the commands every phone already
-has: `screencap`, `uiautomator`, `getprop`.
+No third-party `.so`, `.dex` or `.apk`, and no other Tigr module. The agent uses libc and the
+commands every phone already has: `screencap`, `uiautomator`, `uinput`, `input`, `am`, `pm`.
+
+## Speed
+
+Median round trip through `tigrmcp run` over USB on a Samsung SM-G990E (Android 16), from
+`tests/bench.ps1`:
+
+| Operation | v0.1.1 | v0.2.0 |
+| --- | --- | --- |
+| click | 44 ms | 15 ms |
+| 100 clicks in a row | 5.4 s | 1.6 s |
+| `device_info` | 335 ms | 111 ms |
+| full screenshot | 619 ms | 287 ms |
+| 400x300 region screenshot | 329 ms | 176 ms |
+| `find_image` by name | 879 ms | 576 ms |
+| 100 KB request | 10.3 s | 22 ms |
+
+`dump_hierarchy` takes about 3 s: that time is spent inside Android's `uiautomator`.
 
 ## Get it
 
 Download `tigrmcp-<version>-windows-x64.zip` from the
 [latest release](https://github.com/conkiubebong/tigr_android_mcp/releases/latest) and unzip it.
 
-Or build from source with DaoMai 0.2.37 and a checkout of
-[tigr_json](https://github.com/conkiubebong/tigr_json) beside this folder:
+Or build from source with DaoMai 0.2.37:
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File tools\build.ps1
@@ -32,38 +48,80 @@ claude mcp add android -- C:\path\to\tigrmcp.exe run -s <serial>
 `run` speaks MCP over `adb shell`, so no port is opened and the agent exits with the connection.
 It works the same over wireless debugging (`adb connect`).
 
+### Look
+
 | Tool | Arguments | Result |
 | --- | --- | --- |
-| `device_info` | | model, Android, SDK, ABI, screen size |
+| `device_info` | | model, Android, ABI, screen size, orientation, touch backend |
 | `screenshot` | `region`, `scale` (1..8) | PNG image |
-| `ui_dump` | `region`, `mode`, `contains`, `all` | one line per node with tap point |
-| `save_template` | `name`, `region` | keeps a crop on the phone |
-| `find_image` | `name` or `template_base64`, `region`, `tolerance`, `max_results`, `timeout_ms` | tap point, bounds, score |
-| `wait_screen` | `mode` (`change`, `stable`), `region`, `stable_ms`, `timeout_ms` | state and time taken |
-| `tap`, `long_press` | `x`, `y`, `duration_ms` | |
-| `swipe` | `x1`, `y1`, `x2`, `y2`, `duration_ms` | |
-| `key` | `key`, `long_press` | |
-| `type_text` | `text` (ASCII) | |
+| `dump_hierarchy` | `region`, `mode`, `contains`, `all`, `xml` | one line per node with tap point |
+| `wait_screen` | `mode` (`change`, `stable`), `region`, `stable`, `timeout` | state and time taken |
+
+### Elements and images
+
+A selector is any of `text`, `textContains`, `textStartsWith`, `description`,
+`descriptionContains`, `resourceId`, `className`, `clickable`, plus `instance` (from 0),
+`region` and `timeout`. The names follow uiautomator2.
+
+| Tool | Extra arguments |
+| --- | --- |
+| `find_element`, `click_element` | |
+| `long_click_element` | `duration` |
+| `set_text` | `value` |
+| `wait_element` | `gone` |
+| `save_template` | `name`, `region` |
+| `find_image`, `click_image` | `name` or `template_base64`, `region`, `tolerance`, `timeout` |
+
+### Touch, keys and apps
+
+Coordinates are pixels, or a ratio of the screen when below 1. Times are seconds. Both follow the
+current orientation.
+
+| Tool | Arguments |
+| --- | --- |
+| `click`, `double_click`, `long_click` | `x`, `y`, `duration` |
+| `swipe` | `fx`, `fy`, `tx`, `ty`, `duration`, `steps` |
+| `swipe_points` | `points` (`[[x,y],...]`), `duration` |
+| `drag` | `sx`, `sy`, `ex`, `ey`, `duration` |
+| `pinch` | `from`, `to` (finger distance), `cx`, `cy`, `duration` |
+| `press` | `key` and `long_press`, or `keys` held together |
+| `send_keys` | `text` (ASCII), `clear` |
+| `app_start`, `app_stop`, `app_clear` | `package` (`app_clear` deletes the app's data) |
+| `app_current`, `app_list` | `system` |
+| `open_notification` | `close` |
+| `screen_on`, `screen_off` | |
+
+`run --tools full` adds `touch_events`, for gestures you build yourself:
+
+```json
+{"events": [{"a": "down", "x": 300, "y": 1500},
+            {"a": "down", "id": 1, "x": 700, "y": 1500, "wait": 0.05},
+            {"a": "move", "x": 200, "y": 1500},
+            {"a": "move", "id": 1, "x": 800, "y": 1500, "wait": 0.05},
+            {"a": "up"}, {"a": "up", "id": 1}]}
+```
+
+The v0.1 names `tap`, `long_press`, `key`, `type_text` and `ui_dump` still work.
+
+### How touches are sent
+
+The server keeps one Android `uinput` process open and writes events to it, so a touch does not
+pay the start-up cost of `input` and several fingers are possible. If `uinput` is missing or
+fails, gestures fall back to `input` (one finger only); `run --backend input` forces that.
+`device_info` reports which one is in use.
 
 ## Use from the command line
 
 ```powershell
 tigrmcp info -s <serial>
 tigrmcp shot -s <serial> -o top.png --region 0,0,100%,25%
-tigrmcp shot -s <serial> -o small.png --region 100,200,600,900 --scale 2
-tigrmcp dump -s <serial> --region 0,70%,100%,30% --mode center
 tigrmcp dump -s <serial> --contains search
+tigrmcp call -s <serial> app_start '{\"package\":\"com.android.settings\"}'
 ```
 
-Any other tool runs with `call`:
-
-```powershell
-tigrmcp call -s <serial> save_template '{\"name\":\"ok\",\"region\":\"100,200,300,90\"}'
-tigrmcp call -s <serial> find_image '{\"name\":\"ok\",\"timeout_ms\":5000}'
-```
-
-Windows PowerShell 5.1 splits a JSON argument that contains a space. Write such a call as
-`tigrmcp --% call -s <serial> type_text "{\"text\":\"hello world\"}"`.
+`call` runs one tool and uses `input` for touches. Windows PowerShell 5.1 splits a JSON argument
+that contains a space; write such a call as
+`tigrmcp --% call -s <serial> send_keys "{\"text\":\"hello world\"}"`.
 
 ## MCP over HTTP (Wi-Fi)
 
@@ -75,7 +133,7 @@ tigrmcp stop -s <serial>
 
 `start` prints the token; every request needs `Authorization: Bearer <token>`. The token stays in
 `/data/local/tmp/tigr-token` until you delete it. HTTP is not encrypted: use `--wifi` only on a
-network you trust.
+network you trust, never on an open one you do not control.
 
 `region` is `x,y,w,h`; each value is pixels or a percentage of the screen. A region that runs past
 the edge is clipped. `mode` chooses which nodes belong to a region: `intersects` (default),
@@ -85,27 +143,35 @@ the edge is clipped. `mode` chooses which nodes belong to a region: `intersects`
 
 ```tigr
 from android_mcp import parse_region, parse_nodes, format_nodes, encode_png
+from android_mcp.gesture import path, pinch, check_events
 ```
 
 See [the documentation](android_mcp/docs/README.md).
 
+## Tests
+
+```powershell
+powershell -File tests\run_tests.ps1                          # on the PC
+powershell -File tests\device_matrix.ps1 -Serial <serial>     # on a phone
+powershell -File tests\bench.ps1 -Serial <serial> -Cli work\dist\tigrmcp.exe
+```
+
+The device matrix sends real touches and keys, opens Settings and Play Store, force-stops them
+and rotates the screen, so run it only on a phone you may touch.
+
 ## Limits
 
-- Tried on one phone: Samsung SM-G990E, Android 16, arm64.
+- Tried on one phone: Samsung SM-G990E, Android 16, arm64. The armv7 agent was run on that phone
+  only.
 - The launcher is Windows x64 only.
-- `ui_dump` fails where `uiautomator dump` fails (animating screens, or another UiAutomation
-  client such as uiautomator2 or Appium). Use `screenshot` there.
-- `type_text` sends ASCII only; Vietnamese and other non-ASCII text is refused.
+- `dump_hierarchy` and the element tools fail where `uiautomator dump` fails (animating screens,
+  or another UiAutomation client such as uiautomator2 or Appium). Use images there.
+- `send_keys` sends ASCII only; Vietnamese and other non-ASCII text is refused.
 - `input` reports success even for an unknown key name, so check the screen after acting.
 - `find_image` does not scale or rotate the template. A difference concentrated in one small
   spot can be missed.
 - No video stream: `wait_screen` polls `screencap`.
-- Large requests are slow to parse: 20 KB takes about 0.4 s, 100 KB about 10 s. For a big
-  template use `save_template` and pass its `name` instead of `template_base64`.
-- `tests/device_matrix.ps1 -Serial <serial>` runs the on-device checks. It sends real input, so
-  run it only on a phone you may touch.
-- The armv7 agent was run on an arm64 phone only; `--wifi` and a real MCP client over HTTP are
-  untested.
+- No real MCP client has been run against the HTTP transport.
 - Anyone who can run `adb` against the phone can run the agent; it has the shell user's rights.
 
 Licence: MIT or Apache-2.0.

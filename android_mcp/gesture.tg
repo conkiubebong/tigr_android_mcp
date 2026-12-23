@@ -1,0 +1,132 @@
+"""Gestures as touch event lists (pure: nothing here touches a phone).
+
+An event is one finger going down, moving or lifting, and the wait that follows it. Every
+gesture builder returns a list that `check_events` accepts; a backend plays it.
+Times are milliseconds here; the tools take seconds.
+"""
+
+MAX_EVENTS: int = 500
+MAX_TOTAL_MS: int = 60000
+MAX_FINGERS: int = 10
+_STEP_MS: int = 10
+
+
+class TouchEvent:
+    action: str    # "down", "move" or "up"
+    finger: int
+    x: int
+    y: int
+    wait_ms: int   # slept after this event
+
+    def __init__(self, action: str, finger: int, x: int, y: int, wait_ms: int) -> None:
+        self.action = action
+        self.finger = finger
+        self.x = x
+        self.y = y
+        self.wait_ms = wait_ms
+
+
+def to_pixel(value: float, full: int, name: str) -> int:
+    """A value below 1 is a ratio of the screen, anything else a pixel."""
+    if value < 0.0 or value >= float(full):
+        raise ValueError(name + " is outside the screen (0.." + str(full - 1) + ", or a ratio below 1)")
+    if value < 1.0:
+        return int(value * float(full))
+    return int(value)
+
+
+def milliseconds(seconds: float, low_ms: int, name: str) -> int:
+    value: int = int(seconds * 1000.0 + 0.5)
+    if value < low_ms or value > MAX_TOTAL_MS:
+        raise ValueError(name + " must be " + str(low_ms / 1000) + " to 60 seconds")
+    return value
+
+
+def check_events(events: list[TouchEvent], width: int, height: int) -> None:
+    """Reject a sequence before anything is sent: order per finger, bounds and length."""
+    if len(events) == 0 or len(events) > MAX_EVENTS:
+        raise ValueError("1.." + str(MAX_EVENTS) + " events")
+    held: list[bool] = []
+    for i in range(MAX_FINGERS):
+        held.append(False)
+    total: int = 0
+    for event in events:
+        if event.finger < 0 or event.finger >= MAX_FINGERS:
+            raise ValueError("finger id must be 0..9")
+        if event.x < 0 or event.x >= width or event.y < 0 or event.y >= height:
+            raise ValueError("event outside the " + str(width) + "x" + str(height) + " screen")
+        if event.wait_ms < 0:
+            raise ValueError("wait must not be negative")
+        total += event.wait_ms
+        if event.action == "down":
+            if held[event.finger]:
+                raise ValueError("finger " + str(event.finger) + " is already down")
+            held[event.finger] = True
+        elif event.action == "move" or event.action == "up":
+            if not held[event.finger]:
+                raise ValueError(event.action + " without down for finger " + str(event.finger))
+            held[event.finger] = event.action == "move"
+        else:
+            raise ValueError("action is down, move or up")
+    if total > MAX_TOTAL_MS:
+        raise ValueError("the sequence lasts more than 60 seconds")
+    for i in range(MAX_FINGERS):
+        if held[i]:
+            raise ValueError("finger " + str(i) + " is never lifted")
+
+
+def click(x: int, y: int, hold_ms: int = 10) -> list[TouchEvent]:
+    return [TouchEvent("down", 0, x, y, hold_ms), TouchEvent("up", 0, x, y, 0)]
+
+
+def double_click(x: int, y: int, gap_ms: int = 100) -> list[TouchEvent]:
+    """Android accepts a gap up to about 300 ms (measured on Android 16)."""
+    return [TouchEvent("down", 0, x, y, 40), TouchEvent("up", 0, x, y, gap_ms),
+            TouchEvent("down", 0, x, y, 40), TouchEvent("up", 0, x, y, 0)]
+
+
+def _steps(duration_ms: int, steps: int) -> int:
+    if steps > 0:
+        return min(steps, MAX_EVENTS - 2)
+    return max(1, min(duration_ms // _STEP_MS, 100))
+
+
+def path(points: list[list[int]], duration_ms: int, steps: int = 0, hold_ms: int = 0) -> list[TouchEvent]:
+    """Press on the first point, optionally hold, travel through the rest, lift."""
+    if len(points) < 2 or len(points) > 50:
+        raise ValueError("2..50 points")
+    legs: int = len(points) - 1
+    per_leg: int = max(1, _steps(duration_ms // legs, steps))
+    per_leg = max(1, min(per_leg, (MAX_EVENTS - 2) // legs))
+    total: int = per_leg * legs
+    events: list[TouchEvent] = [TouchEvent("down", 0, points[0][0], points[0][1], hold_ms)]
+    done: int = 0
+    for leg in range(legs):
+        start: list[int] = points[leg]
+        end: list[int] = points[leg + 1]
+        for k in range(1, per_leg + 1):
+            done += 1
+            # Spread the duration so the waits add up to it exactly.
+            wait: int = duration_ms * done // total - duration_ms * (done - 1) // total
+            x: int = start[0] + (end[0] - start[0]) * k // per_leg
+            y: int = start[1] + (end[1] - start[1]) * k // per_leg
+            events.append(TouchEvent("move", 0, x, y, wait))
+    last: list[int] = points[legs]
+    events.append(TouchEvent("up", 0, last[0], last[1], 0))
+    return events
+
+
+def pinch(cx: int, cy: int, start: int, end: int, duration_ms: int) -> list[TouchEvent]:
+    """Two fingers on a horizontal line through (cx, cy), `start` to `end` pixels apart."""
+    if start < 0 or end < 0:
+        raise ValueError("finger distance must not be negative")
+    count: int = max(2, min(duration_ms // _STEP_MS, 60))
+    events: list[TouchEvent] = [TouchEvent("down", 0, cx - start // 2, cy, 0), TouchEvent("down", 1, cx + start // 2, cy, 20)]
+    for k in range(1, count + 1):
+        apart: int = start + (end - start) * k // count
+        wait: int = duration_ms * k // count - duration_ms * (k - 1) // count
+        events.append(TouchEvent("move", 0, cx - apart // 2, cy, 0))
+        events.append(TouchEvent("move", 1, cx + apart // 2, cy, wait))
+    events.append(TouchEvent("up", 0, cx - end // 2, cy, 0))
+    events.append(TouchEvent("up", 1, cx + end // 2, cy, 0))
+    return events

@@ -120,7 +120,7 @@ $line = Request 'ping'
 Add-Row 'protocol' 'notification silent, then ping' ($line -match ('"id":' + $script:ident + ',"result":\{\}')) 0 $line
 $line = Request 'tools/list'
 $names = [regex]::Matches($line, '"name":"([a-z_]+)","description"') | ForEach-Object { $_.Groups[1].Value }
-Add-Row 'protocol' 'tools/list has 11 tools' ($names.Count -eq 11) 0 ($names -join ',')
+Add-Row 'protocol' 'tools/list has 29 tools' ($names.Count -eq 29) 0 ($names -join ',')
 $line = Request 'no/such'
 Add-Row 'protocol' 'unknown method -32601' ($line -match '-32601') 0 $line
 Send-Line '{"jsonrpc":'
@@ -212,7 +212,7 @@ Check 'wait_screen' 'bad region rejected' 'wait_screen' @{ region = 'x' } $true
 
 # ---- input: arguments ----
 Check 'input' 'tap missing y' 'tap' @{ x = 1 } $true 'missing argument'
-Check 'input' 'tap negative rejected' 'tap' @{ x = -5; y = 10 } $true
+Check 'input' 'tap negative rejected' 'tap' @{ x = -5; y = 10 } $true 'outside the screen'
 Check 'input' 'swipe missing' 'swipe' @{ x1 = 1; y1 = 1 } $true 'missing argument'
 Check 'input' 'swipe negative duration rejected' 'swipe' @{ x1 = 1; y1 = 1; x2 = 2; y2 = 2; duration_ms = -1 } $true
 Check 'input' 'long_press huge duration rejected' 'long_press' @{ x = 1; y = 1; duration_ms = 99999999 } $true
@@ -233,7 +233,7 @@ $after = (Call 'ui_dump').Text
 Add-Row 'input' 'swipe changed the list' ($before -ne $after) 0 'dump before vs after'
 $m = [regex]::Match($after, 'TextView "([^"]+)" id=title bounds=\S+ tap=(\d+),(\d+)')
 if ($m.Success) {
-    Check 'input' "tap row $($m.Groups[1].Value)" 'tap' @{ x = [int]$m.Groups[2].Value; y = [int]$m.Groups[3].Value } $false 'tapped'
+    Check 'input' "tap row $($m.Groups[1].Value)" 'tap' @{ x = [int]$m.Groups[2].Value; y = [int]$m.Groups[3].Value } $false 'clicked .* via uinput'
     Call 'wait_screen' @{ mode = 'stable' } | Out-Null
     $inside = (Call 'ui_dump').Text
     Add-Row 'input' 'tap opened a page' ($inside -ne $after) 0 $m.Groups[1].Value
@@ -243,13 +243,16 @@ if ($m.Success) {
 Check 'input' 'key numeric 3 (HOME)' 'key' @{ key = '3' } $false
 Call 'wait_screen' @{ mode = 'stable' } | Out-Null
 $home1 = (Call 'ui_dump').Text
-Check 'input' 'long_press empty launcher' 'long_press' @{ x = 540; y = 1500; duration_ms = 900 } $false 'long-pressed'
+Check 'input' 'long_press empty launcher' 'long_press' @{ x = 540; y = 1500; duration_ms = 900 } $false 'long-clicked .* via uinput'
 Call 'wait_screen' @{ mode = 'stable' } | Out-Null
 Add-Row 'input' 'long_press changed the screen' ((Call 'ui_dump').Text -ne $home1) 0 'launcher edit mode expected'
 Call 'key' @{ key = 'BACK' } | Out-Null
 Call 'key' @{ key = 'HOME' } | Out-Null
 Call 'wait_screen' @{ mode = 'stable' } | Out-Null
-$search = [regex]::Match((Call 'ui_dump' @{ contains = 'Search' }).Text, 'tap=(\d+),(\d+)')
+# The all-apps search field: swiping up is more reliable than the home screen search bar.
+Call 'swipe' @{ x1 = 540; y1 = 1600; x2 = 540; y2 = 500 } | Out-Null
+Call 'wait_screen' @{ mode = 'stable' } | Out-Null
+$search = [regex]::Match((Call 'ui_dump').Text, '(?m)^EditText .*tap=(\d+),(\d+)')
 if ($search.Success) {
     Call 'tap' @{ x = [int]$search.Groups[1].Value; y = [int]$search.Groups[2].Value } | Out-Null
     Call 'wait_screen' @{ mode = 'stable' } | Out-Null
@@ -269,11 +272,168 @@ if ($search.Success) {
         Add-Row 'type_text' $key ($field -ceq $samples[$key]) $sent.Ms "sent=[$($samples[$key])] field=[$field] reply=$($sent.Text)"
     }
     Invoke-Adb 'input keycombination CTRL_LEFT A; input keyevent DEL' | Out-Null
-} else { Add-Row 'type_text' 'find launcher search box' $false 0 'no Search node on home screen' }
+} else { Add-Row 'type_text' 'find launcher search box' $false 0 'no search field in all apps' }
 Invoke-Adb 'input keyevent HOME' | Out-Null
 
 $mcp.StandardInput.Close()
 Add-Row 'protocol' 'server exits on stdin EOF' ($mcp.WaitForExit(10000)) 0 "exit=$($mcp.ExitCode)"
+
+# ---- v0.2: a second session with the raw touch tool ----
+$mcp = Start-Tool $cli @('run', '-s', $Serial, '--tools', 'full')
+$mcpErr = $mcp.StandardError.ReadToEndAsync()
+Request 'initialize' '{"protocolVersion":"2025-06-18"}' | Out-Null
+$line = Request 'tools/list'
+$count = [regex]::Matches($line, '"name":"([a-z_]+)","description"').Count
+Add-Row 'v2' '--tools full adds touch_events' ($count -eq 30 -and $line -match '"touch_events"') 0 "tools=$count"
+Check 'v2' 'device_info reports uinput' 'device_info' @{} $false 'touch=uinput'
+
+function Get-Field { return [regex]::Match((Call 'dump_hierarchy').Text, '(?m)^EditText "(.*)"( desc=| id=| bounds=)').Groups[1].Value }
+function Open-Search {
+    Invoke-Adb 'input keyevent HOME; input keyevent HOME; sleep 1' | Out-Null
+    Call 'swipe' @{ fx = 540; fy = 1600; tx = 540; ty = 500 } | Out-Null
+    Call 'wait_element' @{ className = 'EditText'; timeout = 8 } | Out-Null
+    Call 'click_element' @{ className = 'EditText' } | Out-Null
+}
+# Touch events exactly as the kernel saw them, while $action runs.
+function Watch-Touch([scriptblock]$action) {
+    $node = Invoke-Adb 'getevent -pl 2>/dev/null | grep -B1 tigr-touch | grep -o "/dev/input/event[0-9]*" | head -1'
+    $watcher = Start-Tool $adb @('-s', $Serial, 'shell', "timeout 3 getevent -l $node")
+    Start-Sleep -Milliseconds 700
+    & $action
+    $events = $watcher.StandardOutput.ReadToEnd()
+    $watcher.WaitForExit()
+    return $events
+}
+
+Open-Search
+Check 'v2' 'find_element by class' 'find_element' @{ className = 'EditText' } $false '^1 found'
+Check 'v2' 'find_element none' 'find_element' @{ text = 'zzz-nothing' } $false '^0 found'
+Check 'v2' 'selector required' 'find_element' @{} $true 'give a selector'
+Check 'v2' 'click_element missing' 'click_element' @{ text = 'zzz-nothing' } $true 'no element matches'
+Check 'v2' 'wait_element present' 'wait_element' @{ className = 'EditText'; timeout = 5 } $false '^present'
+Check 'v2' 'wait_element gone' 'wait_element' @{ text = 'zzz-nothing'; gone = $true; timeout = 5 } $false '^gone'
+Check 'v2' 'wait_element times out' 'wait_element' @{ text = 'zzz-nothing'; timeout = 1 } $false '^timeout'
+Check 'v2' 'set_text' 'set_text' @{ className = 'EditText'; value = 'mmmmmmmmmm' } $false 'set text'
+$value = Get-Field
+Add-Row 'v2' 'set_text reached the field' ($value -ceq 'mmmmmmmmmm') 0 $value
+$box = [regex]::Match((Call 'find_element' @{ className = 'EditText' }).Text, 'tap=(\d+),(\d+)')
+$bx = [int]$box.Groups[1].Value - 60; $by = [int]$box.Groups[2].Value
+
+$selected = 0
+foreach ($i in 1..10) {
+    Call 'send_keys' @{ text = 'mmmmmmmmmm'; clear = $true } | Out-Null
+    Start-Sleep -Milliseconds 400
+    Call 'double_click' @{ x = $bx; y = $by } | Out-Null
+    Start-Sleep -Milliseconds 400
+    Call 'send_keys' @{ text = 'X' } | Out-Null
+    if ((Get-Field) -ceq 'X') { $selected++ }
+}
+Add-Row 'v2' 'double_click selects the word, 10 runs' ($selected -eq 10) 0 "$selected/10"
+Call 'send_keys' @{ text = 'abc'; clear = $true } | Out-Null
+Check 'v2' 'press keys together' 'press' @{ keys = @('CTRL_LEFT', 'A') } $false 'KEYCODE_CTRL_LEFT\+KEYCODE_A'
+Call 'send_keys' @{ text = 'Z' } | Out-Null
+$value = Get-Field
+Add-Row 'v2' 'CTRL+A then typing replaces all' ($value -ceq 'Z') 0 $value
+Check 'v2' 'press one key in keys rejected' 'press' @{ keys = @('A') } $true '2\.\.4'
+Check 'v2' 'send_keys clear with empty text' 'send_keys' @{ text = ''; clear = $true } $false 'typed 0'
+
+# 40 clicks on an empty part of the search page, compared with what the kernel reports.
+Call 'send_keys' @{ text = 'zzqqxx'; clear = $true } | Out-Null
+$points = @(); foreach ($i in 0..39) { $points += , @((60 + ($i * 137) % 960), (700 + ($i * 211) % 1200)) }
+$events = Watch-Touch { foreach ($p in $points) { Call 'click' @{ x = $p[0]; y = $p[1] } | Out-Null } }
+$xs = [regex]::Matches($events, 'ABS_MT_POSITION_X\s+([0-9a-f]+)') | ForEach-Object { [Convert]::ToInt32($_.Groups[1].Value, 16) }
+$ys = [regex]::Matches($events, 'ABS_MT_POSITION_Y\s+([0-9a-f]+)') | ForEach-Object { [Convert]::ToInt32($_.Groups[1].Value, 16) }
+$exact = 0
+$seenPoints = @{}
+# The kernel drops an axis value equal to the previous one, so follow the last seen value.
+$lastX = -1; $lastY = -1; $downs = 0; $pressed = $false
+foreach ($l in ($events -split "\n")) {
+    if ($l -match 'ABS_MT_POSITION_X\s+([0-9a-f]+)') { $lastX = [Convert]::ToInt32($Matches[1], 16) }
+    elseif ($l -match 'ABS_MT_POSITION_Y\s+([0-9a-f]+)') { $lastY = [Convert]::ToInt32($Matches[1], 16) }
+    elseif ($l -match 'BTN_TOUCH\s+DOWN') { $pressed = $true }
+    elseif ($l -match 'SYN_REPORT' -and $pressed) { if ($downs -lt 40 -and $lastX -eq $points[$downs][0] -and $lastY -eq $points[$downs][1]) { $exact++ }; $downs++; $pressed = $false }
+}
+Add-Row 'v2' '40 clicks arrive at the exact pixel' ($downs -eq 40 -and $exact -eq 40) 0 "downs=$downs exact=$exact"
+Check 'v2' 'ratio coordinates' 'click' @{ x = 0.5; y = 0.9 } $false 'clicked 540,2106'
+
+$events = Watch-Touch { $script:pinch = Call 'pinch' @{ cx = 540; cy = 1400; from = 200; to = 600; duration = 0.3 } }
+$slots = @([regex]::Matches($events, 'ABS_MT_SLOT\s+([0-9a-f]+)') | ForEach-Object { $_.Groups[1].Value } | Sort-Object -Unique)
+$ids = [regex]::Matches($events, 'ABS_MT_TRACKING_ID\s+0000').Count
+Add-Row 'v2' 'pinch puts two fingers down' (-not $pinch.Error -and $ids -eq 2 -and $slots.Count -ge 2) $pinch.Ms "fingers=$ids slots=$($slots -join '+') $($pinch.Text)"
+$events = Watch-Touch { $script:touch = Call 'touch_events' @{ events = @(@{ a = 'down'; x = 300; y = 1500 }, @{ a = 'down'; id = 1; x = 700; y = 1500; wait = 0.05 }, @{ a = 'up' }, @{ a = 'up'; id = 1 }) } }
+Add-Row 'v2' 'touch_events two fingers' (-not $touch.Error -and [regex]::Matches($events, 'ABS_MT_TRACKING_ID\s+0000').Count -eq 2) $touch.Ms $touch.Text
+Check 'v2' 'touch_events up without down' 'touch_events' @{ events = @(@{ a = 'up'; x = 1; y = 1 }, @{ a = 'up' }) } $true 'without down'
+Check 'v2' 'touch_events never lifted' 'touch_events' @{ events = @(@{ a = 'down'; x = 1; y = 1 }) } $true 'never lifted'
+Check 'v2' 'pinch off screen rejected' 'pinch' @{ from = 10; to = 1079; cx = 100 } $true 'leave the screen'
+Check 'v2' 'swipe_points' 'swipe_points' @{ points = @(@(200, 1800), @(800, 1800), @(800, 1200)); duration = 0.3 } $false 'through 3 points'
+Check 'v2' 'swipe_points one point rejected' 'swipe_points' @{ points = @(, @(1, 1)) } $true '2\.\.50'
+Check 'v2' 'drag' 'drag' @{ sx = 540; sy = 1800; ex = 540; ey = 1500; duration = 0.3 } $false 'dragged .* via uinput'
+$watch = [Diagnostics.Stopwatch]::StartNew()
+$r = Call 'long_click' @{ x = 540; y = 1900; duration = 1.2 }
+Add-Row 'v2' 'long_click lasts its duration' (-not $r.Error -and $watch.ElapsedMilliseconds -ge 1200 -and $watch.ElapsedMilliseconds -lt 1700) $watch.ElapsedMilliseconds $r.Text
+
+# apps and system
+Check 'v2' 'app_start settings' 'app_start' @{ package = 'com.android.settings' } $false 'started com.android.settings/'
+Start-Sleep -Seconds 2
+Check 'v2' 'app_current is settings' 'app_current' @{} $false 'package=com\.android\.settings'
+Check 'v2' 'app_stop settings' 'app_stop' @{ package = 'com.android.settings' } $false 'stopped'
+Start-Sleep -Seconds 1
+Check 'v2' 'app_current left settings' 'app_current' @{} $false 'package=(?!com\.android\.settings\b)'
+Check 'v2' 'app_list system' 'app_list' @{ system = $true } $false 'com\.android\.settings'
+Check 'v2' 'app_list user' 'app_list' @{} $false
+Check 'v2' 'app_start not installed' 'app_start' @{ package = 'no.such.app' } $true 'not installed'
+Check 'v2' 'package injection rejected' 'app_stop' @{ package = 'a;reboot' } $true 'only letters'
+Check 'v2' 'app_clear not installed' 'app_clear' @{ package = 'no.such.app' } $true 'not installed'
+Check 'v2' 'open_notification' 'open_notification' @{} $false 'opened'
+Check 'v2' 'close notification' 'open_notification' @{ close = $true } $false 'closed'
+Check 'v2' 'screen_on' 'screen_on' @{} $false 'WAKEUP'
+Check 'v2' 'dump_hierarchy xml' 'dump_hierarchy' @{ xml = $true } $false '<hierarchy'
+Invoke-Adb 'input keyevent HOME; sleep 1' | Out-Null
+$icon = Call 'find_element' @{ text = 'Play Store' }
+$b = [regex]::Match($icon.Text, 'bounds=(\d+,\d+,\d+,\d+)')
+Call 'save_template' @{ name = 'matrix_icon'; region = $b.Groups[1].Value } | Out-Null
+Check 'v2' 'click_image opens the app' 'click_image' @{ name = 'matrix_icon'; timeout = 5 } $false 'score=1000 via uinput'
+Start-Sleep -Seconds 3
+Check 'v2' 'app_current after click_image' 'app_current' @{} $false 'package=com\.android\.vending'
+Call 'app_stop' @{ package = 'com.android.vending' } | Out-Null
+Check 'v2' 'click_image absent' 'click_image' @{ name = 'matrix_icon'; region = '0,0,100%,10%' } $true 'image not found'
+
+# rotation: uinput takes portrait coordinates, the tools take the current orientation
+$auto = Invoke-Adb 'settings get system accelerometer_rotation'
+$user = Invoke-Adb 'settings get system user_rotation'
+foreach ($turn in 1, 3) {
+    Invoke-Adb "settings put system accelerometer_rotation 0; settings put system user_rotation $turn; am force-stop com.android.settings; am start -a android.settings.SETTINGS; sleep 3" | Out-Null
+    $info = (Call 'device_info').Text
+    $before = (Call 'dump_hierarchy').Text
+    $row = [regex]::Match($before, 'TextView "(Network[^"]*|Connections|Display|Apps|Sound[^"]*|Notifications|Battery)" id=title bounds=\S+ tap=(\d+),(\d+)')
+    if ($info -match "orientation=$($turn * 90)" -and $row.Success) {
+        $r = Call 'click_element' @{ text = $row.Groups[1].Value; resourceId = 'title' }
+        Start-Sleep -Seconds 2
+        $after = (Call 'dump_hierarchy').Text
+        Add-Row 'v2' "rotation $($turn * 90): click opens $($row.Groups[1].Value)" (-not $r.Error -and $after -ne $before -and $r.Text -match 'via uinput') $r.Ms $r.Text
+    } else { Add-Row 'v2' "rotation $($turn * 90)" $false 0 "info=[$info] row=$($row.Success)" }
+    Call 'press' @{ key = 'BACK' } | Out-Null
+}
+Invoke-Adb "settings put system user_rotation $user; settings put system accelerometer_rotation $auto; am force-stop com.android.settings; input keyevent HOME; sleep 1" | Out-Null
+$mcp.StandardInput.Close()
+Add-Row 'v2' 'session ends cleanly' ($mcp.WaitForExit(10000)) 0 "exit=$($mcp.ExitCode)"
+Start-Sleep -Seconds 1
+$left = Invoke-Adb 'dumpsys input | grep -c tigr-touch; ps -A | grep -c "[u]input.Uinput\|tigr-agent"'
+Add-Row 'v2' 'virtual device and processes gone' (($left -split "\r?\n")[0] -eq '0') 0 "devices/processes=$($left -replace '\s+', '/')"
+
+# the fallback backend
+$mcp = Start-Tool $cli @('run', '-s', $Serial, '--backend', 'input')
+$mcpErr = $mcp.StandardError.ReadToEndAsync()
+Check 'fallback' 'device_info says input' 'device_info' @{} $false 'touch=input'
+Invoke-Adb 'input keyevent HOME; sleep 1' | Out-Null
+Check 'fallback' 'click' 'click' @{ x = 540; y = 280 } $false 'via input'
+Check 'fallback' 'double_click' 'double_click' @{ x = 540; y = 1900 } $false 'via input'
+Check 'fallback' 'swipe' 'swipe' @{ fx = 540; fy = 1800; tx = 540; ty = 1200 } $false 'via input'
+Check 'fallback' 'drag' 'drag' @{ sx = 540; sy = 1800; ex = 540; ey = 1500 } $false 'via input'
+Check 'fallback' 'pinch needs uinput' 'pinch' @{ from = 100; to = 400 } $true 'needs uinput'
+$mcp.StandardInput.Close()
+$mcp.WaitForExit(10000) | Out-Null
+Invoke-Adb 'input keyevent HOME' | Out-Null
 
 # ---- command line ----
 function Test-Cli($name, [string[]]$arguments, $code, $want) {
@@ -353,13 +513,52 @@ if ($start.Code -eq 0) {
     Add-Row 'http' '50 pings in a row' ($good -eq 50) $watch.ElapsedMilliseconds "$good/50"
     $listen = Invoke-Adb "ss -ltn | grep :$port"
     Add-Row 'http' 'listens on loopback only' ($listen -match '127\.0\.0\.1' -and $listen -notmatch '0\.0\.0\.0:8790') 0 $listen
-    $again = Invoke-Tool $cli @('start', '-s', $Serial, '--port', "$port")
-    Add-Row 'http' 'start twice restarts' ($again.Code -eq 0) 0 "exit=$($again.Code) $($again.Err)"
+    Test-Http 'touch over HTTP' 'POST' '/mcp' $token '{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"click","arguments":{"x":540,"y":1900}}}' 200 'via uinput'
+    $again = Invoke-Tool $cli @('start', '-s', $Serial, '--port', "$port")    Add-Row 'http' 'start twice restarts' ($again.Code -eq 0) 0 "exit=$($again.Code) $($again.Err)"
     $stop = Invoke-Tool $cli @('stop', '-s', $Serial)
     Start-Sleep 1
     Add-Row 'http' 'stop' ($stop.Code -eq 0 -and (Http 'POST' '/mcp' $token $ping).Code -ne 200) 0 $stop.Out
     Invoke-Tool $adb @('-s', $Serial, 'forward', '--remove', "tcp:$port") | Out-Null
-}
+    Add-Row 'http' 'stop removes the virtual device' ((Invoke-Adb 'sleep 1; dumpsys input | grep -c tigr-touch') -eq '0') 0 ''
+
+    # --wifi: only meaningful when the PC can reach the phone over the network.
+    $ip = [regex]::Match((Invoke-Adb 'ip -4 addr show wlan0'), 'inet (\d+\.\d+\.\d+\.\d+)').Groups[1].Value
+    if ($ip -and (Test-Connection -ComputerName $ip -Count 1 -Quiet)) {
+        $wifi = Invoke-Tool $cli @('start', '-s', $Serial, '--port', "$port", '--wifi')
+        $token = [regex]::Match($wifi.Out, 'token=([0-9a-f]+)').Groups[1].Value
+        $hostName = '127.0.0.1'
+        function Wifi($auth, $body = '{"jsonrpc":"2.0","id":1,"method":"ping"}') {
+            try {
+                $request = [Net.HttpWebRequest]::Create("http://${ip}:$port/mcp"); $request.Method = 'POST'; $request.Timeout = 15000
+                $request.Proxy = $null; $request.ServicePoint.Expect100Continue = $false
+                $request.Headers.Add('Authorization', "Bearer $auth")
+                $bytes = $utf8.GetBytes($body); $request.ContentLength = $bytes.Length
+                $stream = $request.GetRequestStream(); $stream.Write($bytes, 0, $bytes.Length); $stream.Close()
+                $response = $request.GetResponse()
+                $reader = New-Object IO.StreamReader($response.GetResponseStream(), $utf8)
+                $script:wifiBody = $reader.ReadToEnd(); $reader.Close()
+                return [int]$response.StatusCode
+            } catch { $inner = $_.Exception.InnerException; if ($inner -and $inner.Response) { return [int]$inner.Response.StatusCode }; return 0 }
+        }
+        $watch = [Diagnostics.Stopwatch]::StartNew()
+        $code = Wifi $token
+        Add-Row 'http' 'wifi: ping over the network' ($code -eq 200) $watch.ElapsedMilliseconds "status=$code"
+        Add-Row 'http' 'wifi: wrong token 401' ((Wifi ('0' * 48)) -eq 401) 0 ''
+        $times = @(foreach ($i in 1..50) { $t = [Diagnostics.Stopwatch]::StartNew(); if ((Wifi $token) -eq 200) { $t.Elapsed.TotalMilliseconds } })
+        $sorted = @($times | Sort-Object)
+        Add-Row 'http' 'wifi: 50 pings' ($sorted.Count -eq 50) ([int]$sorted[24]) "$($sorted.Count)/50, median ms in this column"
+        $watch = [Diagnostics.Stopwatch]::StartNew()
+        $code = Wifi $token '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"screenshot","arguments":{}}}'
+        Add-Row 'http' 'wifi: full screenshot' ($code -eq 200 -and $script:wifiBody -match '"data":"iVBOR') $watch.ElapsedMilliseconds "bytes=$($script:wifiBody.Length)"
+        $null = Wifi $token '{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"click","arguments":{"x":540,"y":1900}}}'
+        $watch = [Diagnostics.Stopwatch]::StartNew()
+        $code = Wifi $token '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"click","arguments":{"x":540,"y":1900}}}'
+        Add-Row 'http' 'wifi: click (device already up)' ($code -eq 200 -and $script:wifiBody -match 'via uinput') $watch.ElapsedMilliseconds $script:wifiBody
+        Invoke-Tool $cli @('stop', '-s', $Serial) | Out-Null
+        Start-Sleep 1
+        Add-Row 'http' 'wifi: closed after stop' ((Wifi $token) -eq 0) 0 ''
+    } else { Write-Host 'note: PC cannot reach the phone over Wi-Fi, --wifi cases skipped' }
+    Invoke-Adb 'rm -f /data/local/tmp/tigr-token' | Out-Null}
 
 # ---- 32-bit agent ----
 Invoke-Adb 'chmod 755 /data/local/tmp/tigr-agent-armv7' | Out-Null
@@ -371,7 +570,7 @@ $r = Invoke-Adb '/data/local/tmp/tigr-agent-armv7 dump --region 0,0,100%,20%'
 Add-Row 'armv7' 'dump' ($r -match 'screen=') 0 $r
 
 # ---- cleanup and report ----
-Invoke-Adb 'rm -rf /data/local/tmp/tigr-templates/matrix_a* /data/local/tmp/tigr-inj /data/local/tmp/tigr-shot.png; rm -f /data/local/tmp/tigr-*.xml /data/local/tmp/tigr-*.raw /data/local/tmp/tigr-*.prop' | Out-Null
+Invoke-Adb 'rm -rf /data/local/tmp/tigr-templates/matrix_* /data/local/tmp/tigr-inj /data/local/tmp/tigr-shot.png; rm -f /data/local/tmp/tigr-*.xml /data/local/tmp/tigr-*.raw /data/local/tmp/tigr-*.prop' | Out-Null
 $left = Invoke-Adb 'ls /data/local/tmp/ | grep tigr'
 Add-Row 'cleanup' 'files left on phone' ($left -notmatch '\.(raw|xml|prop|png)') 0 $left
 

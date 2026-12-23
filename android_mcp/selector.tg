@@ -1,0 +1,68 @@
+"""Pick UI nodes the way uiautomator2 selectors do, on an already parsed dump (pure)."""
+
+from android_mcp.region import Region
+from android_mcp.uidump import UiNode, in_region
+
+
+class Selector:
+    """Empty strings mean "any". `instance` counts matches from 0."""
+    text: str
+    text_contains: str
+    text_starts: str
+    desc: str
+    desc_contains: str
+    res_id: str
+    cls: str
+    clickable: str      # "", "true" or "false"
+    instance: int
+
+    def __init__(self) -> None:
+        self.text = ""
+        self.text_contains = ""
+        self.text_starts = ""
+        self.desc = ""
+        self.desc_contains = ""
+        self.res_id = ""
+        self.cls = ""
+        self.clickable = ""
+        self.instance = 0
+
+    def is_empty(self) -> bool:
+        return (self.text == "" and self.text_contains == "" and self.text_starts == "" and self.desc == ""
+                and self.desc_contains == "" and self.res_id == "" and self.cls == "" and self.clickable == "")
+
+
+def _tail(value: str, mark: str) -> str:
+    return value[value.rfind(mark) + 1:len(value)]
+
+
+def matches(node: UiNode, sel: Selector) -> bool:
+    if sel.text != "" and node.text != sel.text:
+        return False
+    if sel.text_contains != "" and node.text.find(sel.text_contains) < 0:
+        return False
+    if sel.text_starts != "" and not node.text.startswith(sel.text_starts):
+        return False
+    if sel.desc != "" and node.desc != sel.desc:
+        return False
+    if sel.desc_contains != "" and node.desc.find(sel.desc_contains) < 0:
+        return False
+    # "title" matches "com.app:id/title"; "Button" matches "android.widget.Button".
+    if sel.res_id != "" and node.res_id != sel.res_id and _tail(node.res_id, "/") != sel.res_id:
+        return False
+    if sel.cls != "" and node.cls != sel.cls and _tail(node.cls, ".") != sel.cls:
+        return False
+    if sel.clickable != "" and node.clickable != (sel.clickable == "true"):
+        return False
+    return True
+
+
+def select(nodes: list[UiNode], sel: Selector, area: Region) -> list[UiNode]:
+    """Visible matches whose centre lies in `area`, in dump order."""
+    if sel.is_empty():
+        raise ValueError("give a selector: text, textContains, textStartsWith, description, descriptionContains, resourceId, className or clickable")
+    found: list[UiNode] = []
+    for node in nodes:
+        if node.x2 > node.x1 and node.y2 > node.y1 and in_region(node, area, "center") and matches(node, sel):
+            found.append(node)
+    return found

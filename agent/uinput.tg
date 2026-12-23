@@ -1,0 +1,161 @@
+"""A virtual touch screen kept open through Android's `uinput` command (android).
+
+One Java process is started once and fed through a pipe, so a touch costs one write instead of
+the ~100 ms that `input` needs to start. Its own "delay" command did not hold events back on
+Android 16, so the waits are slept here. The device disappears when the agent exits.
+"""
+
+from agent.libc import c_strdup, c_free, cstr, shell, now_ms, utf8_bytes, write_all
+from agent.display import Display, display, output
+from android_mcp.gesture import TouchEvent
+
+@extern("C", dll="libc.so", name="popen")
+def _popen(command: usize, mode: usize) -> usize: pass
+@extern("C", dll="libc.so", name="pclose")
+def _pclose(stream: usize) -> i32: pass
+@extern("C", dll="libc.so", name="fileno")
+def _fileno(stream: usize) -> i32: pass
+@extern("C", dll="libc.so", name="usleep")
+def _usleep(micros: i32) -> i32: pass
+@extern("C", dll="libc.so", name="signal")
+def _signal(number: i32, handler: usize) -> usize: pass
+
+_NAME: str = "tigr-touch"
+
+
+class _Device:
+    enabled: bool       # this process wants the uinput backend
+    broken: bool        # it failed: fall back to `input`
+    ready: bool         # the input service lists the device
+    stream: usize
+    fd: int
+    tracking: int
+
+    def __init__(self) -> None:
+        self.enabled = False
+        self.broken = False
+        self.ready = False
+        self.stream = usize(0)
+        self.fd = -1
+        self.tracking = 0
+
+
+_DEVICE: _Device = _Device()
+
+
+def sleep_ms(millis: int) -> None:
+    left: int = millis
+    while left > 0:
+        step: int = min(left, 500)
+        _usleep(i32(step * 1000))
+        left -= step
+
+
+def _write(line: str) -> None:
+    write_all(_DEVICE.fd, utf8_bytes(line))
+
+
+def _axis(code: str, maximum: int) -> str:
+    return "".join(["{\"code\":\"", code, "\",\"info\":{\"value\":0,\"minimum\":0,\"maximum\":", str(maximum), ",\"fuzz\":0,\"flat\":0,\"resolution\":0}}"])
+
+
+def uinput_start() -> None:
+    """Ask for the device. It appears about a second later; `available` waits for it."""
+    _DEVICE.enabled = True
+    screen: Display = display()
+    if not screen.known or not shell("test -x /system/bin/uinput"):
+        _DEVICE.broken = True
+        return
+    wide: int = screen.height if screen.rotation % 2 == 1 else screen.width
+    tall: int = screen.width if screen.rotation % 2 == 1 else screen.height
+    # SIGPIPE ignored: a dead uinput process must become a write error, not kill the agent.
+    _signal(i32(13), usize(1))
+    command: usize = c_strdup(cstr("uinput - >/dev/null 2>&1"))
+    mode: usize = c_strdup(cstr("w"))
+    _DEVICE.stream = _popen(command, mode)
+    c_free(command)
+    c_free(mode)
+    if _DEVICE.stream == usize(0):
+        _DEVICE.broken = True
+        return
+    _DEVICE.fd = int(_fileno(_DEVICE.stream))
+    _write("".join(["{\"id\":1,\"command\":\"register\",\"name\":\"", _NAME, "\",\"vid\":6353,\"pid\":4660,\"bus\":\"usb\",\"configuration\":[",
+                    "{\"type\":\"UI_SET_EVBIT\",\"data\":[\"EV_KEY\",\"EV_ABS\"]},{\"type\":\"UI_SET_KEYBIT\",\"data\":[\"BTN_TOUCH\"]},",
+                    "{\"type\":\"UI_SET_ABSBIT\",\"data\":[\"ABS_MT_SLOT\",\"ABS_MT_TRACKING_ID\",\"ABS_MT_POSITION_X\",\"ABS_MT_POSITION_Y\"]},",
+                    "{\"type\":\"UI_SET_PROPBIT\",\"data\":[\"INPUT_PROP_DIRECT\"]}],\"abs_info\":[",
+                    _axis("ABS_MT_SLOT", 9), ",", _axis("ABS_MT_TRACKING_ID", 65535), ",",
+                    _axis("ABS_MT_POSITION_X", wide - 1), ",", _axis("ABS_MT_POSITION_Y", tall - 1), "]}\n"]))
+
+
+def uinput_available() -> bool:
+    """True when touches can go through uinput. Waits for the device the first time."""
+    if not _DEVICE.enabled or _DEVICE.broken:
+        return False
+    if _DEVICE.ready:
+        return True
+    start_ms: int = now_ms()
+    while now_ms() - start_ms < 4000:
+        if shell("dumpsys input 2>/dev/null | grep -q " + _NAME):
+            # The dispatcher needs a moment more before it delivers from a new device.
+            sleep_ms(300)
+            _DEVICE.ready = True
+            return True
+        sleep_ms(100)
+    _DEVICE.broken = True
+    return False
+
+
+def touch_backend() -> str:
+    return "uinput" if uinput_available() else "input"
+
+
+def _raw(screen: Display, x: int, y: int) -> list[int]:
+    """Current-orientation pixels to the panel's own coordinates."""
+    if screen.rotation == 1:
+        return [screen.height - 1 - y, x]
+    if screen.rotation == 2:
+        return [screen.width - 1 - x, screen.height - 1 - y]
+    if screen.rotation == 3:
+        return [y, screen.width - 1 - x]
+    return [x, y]
+
+
+def uinput_play(events: list[TouchEvent]) -> None:
+    """Send a checked event list. On a failure the backend is given up for this run."""
+    screen: Display = display()
+    down: int = 0
+    try:
+        for event in events:
+            values: list[int] = [3, 47, event.finger]
+            if event.action == "down":
+                _DEVICE.tracking = (_DEVICE.tracking + 1) % 65000
+                values.extend([3, 57, _DEVICE.tracking])
+                if down == 0:
+                    values.extend([1, 330, 1])
+                down += 1
+            if event.action == "up":
+                down -= 1
+                values.extend([3, 57, -1])
+                if down == 0:
+                    values.extend([1, 330, 0])
+            else:
+                point: list[int] = _raw(screen, event.x, event.y)
+                values.extend([3, 53, point[0], 3, 54, point[1]])
+            values.extend([0, 0, 0])
+            words: list[str] = []
+            for value in values:
+                words.append(str(value))
+            _write("".join(["{\"id\":1,\"command\":\"inject\",\"events\":[", ",".join(words), "]}\n"]))
+            sleep_ms(event.wait_ms)
+    except OSError as error:
+        _DEVICE.broken = True
+        raise OSError("uinput stopped working; the next call uses `input`")
+
+
+def uinput_close() -> None:
+    if _DEVICE.stream != usize(0):
+        # Let the last events be read before the device goes away.
+        sleep_ms(50)
+        _pclose(_DEVICE.stream)
+        _DEVICE.stream = usize(0)
+        _DEVICE.ready = False

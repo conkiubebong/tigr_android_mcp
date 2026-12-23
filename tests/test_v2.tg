@@ -1,0 +1,109 @@
+"""Host tests of the JSON reader, the gesture builders and the selectors."""
+
+from android_mcp import Region, parse_nodes
+from android_mcp.jsonio import Json, parse_json, quote_json
+from android_mcp.gesture import TouchEvent, check_events, click, double_click, path, pinch, to_pixel, milliseconds
+from android_mcp.selector import Selector, select
+
+
+def check(value: bool, name: str) -> None:
+    if not value:
+        raise ValueError("failed: " + name)
+
+
+def read(text: str) -> Json:
+    data: bytearray = bytearray(0)
+    for ch in text:
+        code: int = ord(ch)
+        if code < 128:
+            data.append(u8(code))
+        elif code < 2048:
+            data.append(u8(192 | (code >> 6)))
+            data.append(u8(128 | (code & 63)))
+        else:
+            data.append(u8(224 | (code >> 12)))
+            data.append(u8(128 | ((code >> 6) & 63)))
+            data.append(u8(128 | (code & 63)))
+    return parse_json(data)
+
+
+def rejects_json(text: str) -> bool:
+    try:
+        read(text)
+    except ValueError:
+        return True
+    return False
+
+
+def rejects_events(events: list[TouchEvent]) -> bool:
+    try:
+        check_events(events, 100, 200)
+    except ValueError:
+        return True
+    return False
+
+
+def test_json() -> None:
+    value: Json = read("{\"a\":1,\"b\":\"x\\n\\u0041\\ud83d\\ude00 Tiếng\",\"c\":[true,false,null,-2.5e1],\"d\":{}}")
+    check(value.integer("a", 0) == 1, "integer")
+    check(value.string("b", "") == "x\nA" + chr(128512) + " Tiếng", "string escapes and UTF-8")
+    items: list[Json] = value.get("c").items
+    check(len(items) == 4 and items[0].flag and items[2].kind == "z" and float(items[3].text) == -25.0, "array")
+    check(value.get("d").kind == "o" and value.get("zz").kind == "z" and not value.has("zz"), "empty and missing")
+    check(value.number("a", 0.0) == 1.0 and value.string("zz", "f") == "f", "defaults")
+    for bad in ["", "{", "{\"a\"}", "{\"a\":1,}", "[1,]", "01", "1.", "\"abc", "\"\\q\"", "{} x", "tru", "\"\\ud800\""]:
+        check(rejects_json(bad), "rejects " + bad)
+    deep: str = "[" * 40 + "]" * 40
+    check(rejects_json(deep), "depth limit")
+    check(quote_json("a\"\\\n\t") == "\"a\\\"\\\\\\n\\u0009\"", "quote")
+
+
+def test_gesture() -> None:
+    check(to_pixel(0.5, 1080, "x") == 540 and to_pixel(7.0, 1080, "x") == 7 and to_pixel(0.0, 9, "x") == 0, "ratio and pixel")
+    check(milliseconds(0.25, 0, "d") == 250, "seconds")
+    for events in [click(1, 2), double_click(5, 6), path([[0, 0], [99, 199]], 300), pinch(50, 100, 10, 80, 200)]:
+        check(not rejects_events(events), "builder is valid")
+    moves: list[TouchEvent] = path([[0, 0], [90, 100], [10, 10]], 500)
+    total: int = 0
+    for event in moves:
+        total += event.wait_ms
+    check(total == 500, "path lasts exactly its duration: " + str(total))
+    check(moves[len(moves) - 1].x == 10 and moves[len(moves) - 1].action == "up", "path ends on the last point")
+    check(rejects_events([TouchEvent("up", 0, 1, 1, 0)]), "up without down")
+    check(rejects_events([TouchEvent("down", 0, 1, 1, 0)]), "never lifted")
+    check(rejects_events([TouchEvent("down", 0, 100, 1, 0), TouchEvent("up", 0, 1, 1, 0)]), "off screen")
+    check(rejects_events([TouchEvent("down", 10, 1, 1, 0), TouchEvent("up", 10, 1, 1, 0)]), "finger 10")
+    check(rejects_events([TouchEvent("down", 0, 1, 1, 60001), TouchEvent("up", 0, 1, 1, 0)]), "too long")
+
+
+def test_selector() -> None:
+    nodes = parse_nodes("<node text=\"Wi-Fi\" resource-id=\"app:id/title\" class=\"android.widget.TextView\" clickable=\"false\" bounds=\"[0,0][10,10]\" />"
+                        "<node text=\"Wi-Fi Direct\" resource-id=\"app:id/title\" class=\"android.widget.TextView\" clickable=\"true\" bounds=\"[0,20][10,30]\" />")
+    everywhere: Region = Region(0, 0, 100, 100)
+    sel: Selector = Selector()
+    sel.text = "Wi-Fi"
+    check(len(select(nodes, sel, everywhere)) == 1, "exact text")
+    sel = Selector()
+    sel.text_contains = "Wi-Fi"
+    sel.res_id = "title"
+    sel.cls = "TextView"
+    check(len(select(nodes, sel, everywhere)) == 2, "contains, short id and class")
+    sel.clickable = "true"
+    check(select(nodes, sel, everywhere)[0].text == "Wi-Fi Direct", "clickable")
+    check(len(select(nodes, sel, Region(0, 0, 100, 15))) == 0, "region")
+    empty: bool = False
+    try:
+        select(nodes, Selector(), everywhere)
+    except ValueError:
+        empty = True
+    check(empty, "empty selector rejected")
+
+
+def main() -> None:
+    test_json()
+    test_gesture()
+    test_selector()
+    print("v2 tests passed")
+
+
+main()

@@ -1,7 +1,10 @@
-"""Portable core of tigr_android_mcp: regions, UI dump filtering and PNG output."""
+"""Portable core of tigr_android_mcp: regions, selectors, gestures, JSON, UI dump filtering and PNG."""
 
 from android_mcp.region import Region, parse_region
 from android_mcp.uidump import UiNode, parse_nodes, in_region, format_nodes
 from android_mcp.png import encode_png
 from android_mcp.pngread import Picture, read_png
 from android_mcp.match import Match, find_matches
+from android_mcp.jsonio import Json, parse_json, quote_json
+from android_mcp.selector import Selector, select
+from android_mcp.gesture import TouchEvent, to_pixel, milliseconds, check_events, click, double_click, path, pinch

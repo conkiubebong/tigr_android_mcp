@@ -1,13 +1,14 @@
-"""Touch, key and text input through Android's built-in `input` command (shell user).
+"""Touch, key and text input (shell user): uinput when it is up, else Android's `input`.
 
 Every function returns a short result line and raises ValueError (bad argument, nothing
 was sent) or OSError (the command failed). Coordinates are screen pixels.
 """
 
-from android_mcp.inputargs import tap_command, swipe_command, long_press_command, key_command, key_name, text_commands
+from android_mcp.inputargs import tap_command, swipe_command, key_command, key_name, text_commands
+from android_mcp.gesture import TouchEvent, check_events
 from agent.libc import c_system, cstr
-
-
+from agent.display import Display, display
+from agent.uinput import uinput_available, uinput_play, sleep_ms
 
 def _run(command: str) -> None:
     # The redirects keep the child off the MCP stdin and stdout streams.
@@ -16,19 +17,54 @@ def _run(command: str) -> None:
         raise OSError("input command failed (wait status " + str(status) + ")")
 
 
-def tap(x: int, y: int) -> str:
-    _run(tap_command(x, y))
-    return "tapped " + str(x) + "," + str(y)
+def _stroke(events: list[TouchEvent]) -> None:
+    """One finger from down to up, with `input` (about 100 ms to start each command)."""
+    first: TouchEvent = events[0]
+    last: TouchEvent = events[len(events) - 1]
+    total: int = 0
+    for event in events:
+        total += event.wait_ms
+    total -= last.wait_ms
+    if len(events) == 2:
+        if total >= 400:
+            _run(swipe_command(first.x, first.y, first.x, first.y, total))
+        else:
+            _run(tap_command(first.x, first.y))
+    else:
+        # A straight line with no hold is one swipe; anything else goes event by event.
+        straight: bool = first.wait_ms == 0
+        dx: int = last.x - first.x
+        dy: int = last.y - first.y
+        for event in events:
+            if abs((event.x - first.x) * dy - (event.y - first.y) * dx) > abs(dx) + abs(dy):
+                straight = False
+        if straight:
+            _run(swipe_command(first.x, first.y, last.x, last.y, max(1, total)))
+        else:
+            for event in events:
+                _run("input motionevent " + event.action.upper() + " " + str(event.x) + " " + str(event.y))
+                sleep_ms(event.wait_ms)
+            return
+    sleep_ms(last.wait_ms)
 
 
-def swipe(x1: int, y1: int, x2: int, y2: int, duration_ms: int = 300) -> str:
-    _run(swipe_command(x1, y1, x2, y2, duration_ms))
-    return "swiped " + str(x1) + "," + str(y1) + " to " + str(x2) + "," + str(y2) + " in " + str(duration_ms) + " ms"
-
-
-def long_press(x: int, y: int, duration_ms: int = 800) -> str:
-    _run(long_press_command(x, y, duration_ms))
-    return "long-pressed " + str(x) + "," + str(y) + " for " + str(duration_ms) + " ms"
+def play(events: list[TouchEvent]) -> str:
+    """Check a whole sequence, then send it. Returns the backend used."""
+    screen: Display = display()
+    check_events(events, screen.width, screen.height)
+    if uinput_available():
+        uinput_play(events)
+        return "uinput"
+    for event in events:
+        if event.finger != 0:
+            raise OSError("more than one finger needs uinput, which is not available on this run")
+    stroke: list[TouchEvent] = []
+    for event in events:
+        stroke.append(event)
+        if event.action == "up":
+            _stroke(stroke)
+            stroke = []
+    return "input"
 
 
 def key_event(key: str, long_press: bool = False) -> str:
@@ -37,9 +73,25 @@ def key_event(key: str, long_press: bool = False) -> str:
     return ("long-pressed " if long_press else "pressed ") + key_name(key)
 
 
-def type_text(text: str) -> str:
+def key_combination(keys: list[str]) -> str:
+    """Hold several keys together, for example CTRL_LEFT and A (Android 12 or later)."""
+    if len(keys) < 2 or len(keys) > 4:
+        raise ValueError("2..4 keys")
+    names: list[str] = []
+    for key in keys:
+        names.append(key_name(key))
+    _run("input keycombination " + " ".join(names))
+    return "pressed " + "+".join(names)
+
+
+def type_text(text: str, clear: bool = False) -> str:
     """Type into the focused field. All characters are checked before anything is sent."""
-    commands: list[str] = text_commands(text)
+    commands: list[str] = []
+    if text != "" or not clear:
+        commands = text_commands(text)
+    if clear:
+        _run("input keycombination KEYCODE_CTRL_LEFT KEYCODE_A")
+        _run("input keyevent KEYCODE_DEL")
     for command in commands:
         _run(command)
     return "typed " + str(len(text)) + " characters"

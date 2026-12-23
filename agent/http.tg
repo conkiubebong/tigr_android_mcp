@@ -2,13 +2,13 @@
 
     serve_http(bind, port, token, handle)    never returns
 
-`handle` takes one JSON-RPC line and returns the reply, or "" for a notification (202).
+`handle` takes one JSON-RPC message as bytes and returns the reply, or "" for a notification (202).
 One client at a time; every response closes the connection. No SSE: GET answers 405.
 """
 
 import mem
 from agent.libc import c_mmap, c_clock_gettime, c_close, utf8_bytes
-from android_mcp.httpreq import HttpRequest, MAX_HEAD, token_ok, parse_ipv4, find_head_end, parse_head, check_request, body_line, encode_utf8, response_head
+from android_mcp.httpreq import HttpRequest, MAX_HEAD, token_ok, parse_ipv4, find_head_end, parse_head, check_request, encode_utf8, response_head
 
 DEFAULT_BIND: str = "127.0.0.1"
 _READ_MS: int = 10000
@@ -109,7 +109,7 @@ def _answer(s: int, fd: int, status: int, body: bytearray) -> None:
         _transmit(s, fd, body, deadline)
 
 
-def _exchange(s: int, fd: int, token: str, handle: Callable[[str], str]) -> None:
+def _exchange(s: int, fd: int, token: str, handle: Callable[[bytearray], str]) -> None:
     """Read one request and answer it. The read deadline covers the whole request."""
     deadline: int = _now_ms(s) + _READ_MS
     data: bytearray = bytearray(0)
@@ -140,12 +140,7 @@ def _exchange(s: int, fd: int, token: str, handle: Callable[[str], str]) -> None
             return
     reply: str = ""
     try:
-        line: str = body_line(body)
-    except ValueError:
-        _answer(s, fd, 400, bytearray(0))
-        return
-    try:
-        reply = handle(line)
+        reply = handle(body)
     except (ValueError, OSError):
         _answer(s, fd, 500, bytearray(0))
         return
@@ -165,7 +160,7 @@ def _finish(s: int, fd: int) -> None:
     c_close(i32(fd))
 
 
-def serve_http(bind: str, port: int, token: str, handle: Callable[[str], str]) -> None:
+def serve_http(bind: str, port: int, token: str, handle: Callable[[bytearray], str]) -> None:
     """Listen on bind:port ("" is 127.0.0.1) and serve POST /mcp until the process is killed."""
     if not token_ok(token):
         raise ValueError("token must be at least 16 visible ASCII characters")

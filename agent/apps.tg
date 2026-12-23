@@ -1,0 +1,67 @@
+"""Apps and screen state through `am`, `pm` and `cmd` (android, shell user)."""
+
+from agent.libc import shell
+from agent.display import output
+
+
+def _package(name: str) -> str:
+    if len(name) < 1 or len(name) > 200:
+        raise ValueError("package name, for example com.android.settings")
+    for ch in name:
+        if "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._".find(ch) < 0:
+            raise ValueError("a package name has only letters, digits, . and _")
+    return name
+
+
+def _installed(name: str) -> None:
+    if not shell("pm path " + name + " >/dev/null 2>&1"):
+        raise OSError(name + " is not installed")
+
+
+def app_start(name: str) -> str:
+    package: str = _package(name)
+    found: str = output("cmd package resolve-activity --brief -c android.intent.category.LAUNCHER " + package + " | tail -n 1")
+    if not found.startswith(package + "/"):
+        _installed(package)
+        raise OSError(package + " has no launcher activity")
+    # The component comes from the package manager; quoted because a class may hold "$".
+    if not shell("am start -n '" + found.replace("'", "") + "' >/dev/null 2>&1"):
+        raise OSError("cannot start " + found)
+    return "started " + found
+
+
+def app_stop(name: str) -> str:
+    package: str = _package(name)
+    _installed(package)
+    if not shell("am force-stop " + package):
+        raise OSError("cannot stop " + package)
+    return "stopped " + package
+
+
+def app_clear(name: str) -> str:
+    package: str = _package(name)
+    _installed(package)
+    if not shell("pm clear " + package + " >/dev/null 2>&1"):
+        raise OSError("cannot clear " + package)
+    return "cleared all data of " + package
+
+
+def app_current() -> str:
+    line: str = output("dumpsys activity activities | grep -m1 -E 'topResumedActivity=|mResumedActivity:'")
+    for word in line.split(" "):
+        slash: int = word.find("/")
+        if slash > 0 and word.find(".") >= 0:
+            activity: str = word[slash + 1:len(word)].replace("}", "")
+            return "package=" + word[0:slash] + "\nactivity=" + activity
+    raise OSError("no resumed activity (screen locked or off?)")
+
+
+def app_list(system: bool) -> str:
+    listing: str = output("pm list packages" + ("" if system else " -3") + " | sed 's/^package://' | sort")
+    return listing
+
+
+def notifications(expand: bool) -> str:
+    if not shell("cmd statusbar " + ("expand-notifications" if expand else "collapse") + " >/dev/null 2>&1"):
+        raise OSError("cannot reach the status bar")
+    return "notifications " + ("opened" if expand else "closed")

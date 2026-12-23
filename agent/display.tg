@@ -1,0 +1,107 @@
+"""Size and rotation of the built-in screen, and running a command for its output (android)."""
+
+from agent.libc import Buffer, load_file, shell, temp_path, now_ms
+
+_CACHE_MS: int = 1000
+
+
+def utf8_text(data: bytearray) -> str:
+    """Decode through `join`, so the result stays fast to walk."""
+    parts: list[str] = []
+    n: int = len(data)
+    i: int = 0
+    while i < n:
+        first: int = int(data[i])
+        if first < 128:
+            parts.append(chr(first))
+            i += 1
+            continue
+        extra: int = 3 if first >= 240 else (2 if first >= 224 else 1)
+        code: int = first & (63 >> extra)
+        for k in range(1, extra + 1):
+            code = (code << 6) | (int(data[i + k]) & 63 if i + k < n else 0)
+        parts.append(chr(code) if code < 1114112 else "?")
+        i += extra + 1
+    return "".join(parts)
+
+
+def file_text(path: str) -> str:
+    """Read a temporary file and remove it."""
+    data: Buffer = load_file(path, True)
+    octets: bytearray = data.copy()
+    data.free()
+    return utf8_text(octets)
+
+
+def output(command: str) -> str:
+    """stdout of a shell command. The caller only ever passes validated words."""
+    path: str = temp_path(".out")
+    shell("{ " + command + " ; } </dev/null >" + path + " 2>/dev/null")
+    return file_text(path).strip()
+
+
+class Display:
+    rotation: int      # 0..3, quarter turns
+    width: int         # in the current orientation
+    height: int
+    known: bool        # False when `dumpsys input` had no viewport line
+    stamp: int
+
+    def __init__(self) -> None:
+        self.rotation = 0
+        self.width = 0
+        self.height = 0
+        self.known = False
+        self.stamp = 0
+
+
+_LAST: Display = Display()
+
+
+def _after(text: str, mark: str) -> list[int]:
+    """The integers that follow `mark`, up to the next "]" or ","-separated word."""
+    numbers: list[int] = []
+    start: int = text.find(mark)
+    if start < 0:
+        return numbers
+    value: int = 0
+    digits: bool = False
+    for ch in text[start + len(mark):len(text)]:
+        if ch >= "0" and ch <= "9":
+            value = value * 10 + ord(ch) - 48
+            digits = True
+            continue
+        if digits:
+            numbers.append(value)
+            value = 0
+            digits = False
+        if ch == "]" or (not mark.endswith("[") and len(numbers) > 0):
+            break
+    if digits:
+        numbers.append(value)
+    return numbers
+
+
+def display() -> Display:
+    """Cached for a second: `dumpsys input` takes about 30 ms."""
+    now: int = now_ms()
+    if _LAST.width > 0 and now - _LAST.stamp < _CACHE_MS:
+        return _LAST
+    line: str = output("dumpsys input | grep -m1 'Viewport INTERNAL'")
+    turns: list[int] = _after(line, "orientation=")
+    frame: list[int] = _after(line, "logicalFrame=[")
+    if len(turns) > 0 and len(frame) == 4:
+        _LAST.rotation = turns[0] % 4
+        _LAST.width = frame[2] - frame[0]
+        _LAST.height = frame[3] - frame[1]
+        _LAST.known = True
+    else:
+        parts: list[str] = output("wm size | tail -n 1 | sed 's/.*: //; s/x/ /'").split(" ")
+        if len(parts) != 2:
+            raise OSError("cannot read the screen size")
+        _LAST.rotation = 0
+        _LAST.width = int(parts[0])
+        _LAST.height = int(parts[1])
+        _LAST.known = False
+    _LAST.stamp = now
+    return _LAST

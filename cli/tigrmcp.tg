@@ -1,6 +1,6 @@
 """tigrmcp: push the agent to a phone and trigger it, like scrcpy (Windows x64).
 
-    tigrmcp run  -s SERIAL                      MCP stdio server for Claude Code, Cursor, ...
+    tigrmcp run  -s SERIAL [--tools full]       MCP stdio server for Claude Code, Cursor, ...
     tigrmcp info -s SERIAL
     tigrmcp shot -s SERIAL -o FILE.png [--region x,y,w,h] [--scale N]
     tigrmcp dump -s SERIAL [--region x,y,w,h] [--mode M] [--contains TEXT] [--all]
@@ -116,14 +116,15 @@ def _agent_folder() -> str:
 
 
 def _push(adb: str, serial: str) -> None:
-    """Copy the agents that are newer than the ones on the phone."""
+    """Copy the agents every time: `push --sync` only sends newer files, so after a downgrade the
+    phone would keep running the other version. The copy takes a few tens of milliseconds."""
     found: int = 0
     for target in [_ARM64, _ARMV7]:
         local: str = _agent_folder() + "\\" + target[target.rfind("/") + 1:len(target)]
         if not _exists(local):
             continue
         found += 1
-        if _run([adb, "-s", serial, "push", "--sync", local, target], True) != 0:
+        if _run([adb, "-s", serial, "push", local, target], True) != 0:
             raise OSError("adb push failed")
     if found == 0:
         raise OSError("no tigr-agent-* file next to tigrmcp.exe (or in TIGRMCP_AGENTS)")
@@ -168,7 +169,7 @@ def _start(adb: str, serial: str) -> int:
         eprint("tigrmcp: cannot forward port " + port + " (already in use on this PC?); choose --port")
         return 1
     line: str = (_STOP + "; case $(getprop ro.product.cpu.abi) in arm64*) a=" + _ARM64 + " ;; *) a=" + _ARMV7
-                 + " ;; esac; chmod 755 $a; nohup $a http --bind " + bind + " --port " + port
+                 + " ;; esac; chmod 755 $a; nohup $a http --bind " + bind + " --port " + port + (" --tools full" if _option("--tools", "") == "full" else "")
                  + " </dev/null >/dev/null 2>&1 & echo $! > " + _PID
                  + "; sleep 1; kill -0 $(cat " + _PID + ") && echo token=$(cat /data/local/tmp/tigr-token)")
     code: int = _run([adb, "-s", serial, "shell", "-T", line])
@@ -199,7 +200,9 @@ def main() -> int:
         _push(adb, serial)
         base: list[str] = [adb, "-s", serial, "shell", "-T"]
         if command == "run":
-            return _run(base + [_remote("--stdio")])
+            tools: str = " --tools full" if _option("--tools", "") == "full" else ""
+            backend: str = " --backend input" if _option("--backend", "") == "input" else ""
+            return _run(base + [_remote("--stdio" + tools + backend)])
         if command == "info":
             return _run(base + [_remote("info")])
         if command == "start":
