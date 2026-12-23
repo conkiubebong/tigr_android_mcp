@@ -120,7 +120,7 @@ $line = Request 'ping'
 Add-Row 'protocol' 'notification silent, then ping' ($line -match ('"id":' + $script:ident + ',"result":\{\}')) 0 $line
 $line = Request 'tools/list'
 $names = [regex]::Matches($line, '"name":"([a-z_]+)","description"') | ForEach-Object { $_.Groups[1].Value }
-Add-Row 'protocol' 'tools/list has 29 tools' ($names.Count -eq 29) 0 ($names -join ',')
+Add-Row 'protocol' 'tools/list has 32 tools' ($names.Count -eq 32) 0 ($names -join ',')
 $line = Request 'no/such'
 Add-Row 'protocol' 'unknown method -32601' ($line -match '-32601') 0 $line
 Send-Line '{"jsonrpc":'
@@ -284,7 +284,7 @@ $mcpErr = $mcp.StandardError.ReadToEndAsync()
 Request 'initialize' '{"protocolVersion":"2025-06-18"}' | Out-Null
 $line = Request 'tools/list'
 $count = [regex]::Matches($line, '"name":"([a-z_]+)","description"').Count
-Add-Row 'v2' '--tools full adds touch_events' ($count -eq 30 -and $line -match '"touch_events"') 0 "tools=$count"
+Add-Row 'v2' '--tools full adds touch_events' ($count -eq 33 -and $line -match '"touch_events"') 0 "tools=$count"
 Check 'v2' 'device_info reports uinput' 'device_info' @{} $false 'touch=uinput'
 
 function Get-Field { return [regex]::Match((Call 'dump_hierarchy').Text, '(?m)^EditText "(.*)"( desc=| id=| bounds=)').Groups[1].Value }
@@ -397,6 +397,38 @@ Start-Sleep -Seconds 3
 Check 'v2' 'app_current after click_image' 'app_current' @{} $false 'package=com\.android\.vending'
 Call 'app_stop' @{ package = 'com.android.vending' } | Out-Null
 Check 'v2' 'click_image absent' 'click_image' @{ name = 'matrix_icon'; region = '0,0,100%,10%' } $true 'image not found'
+
+# text by OCR, compared with what Android reports for the same screen
+Invoke-Adb 'am force-stop com.android.settings; am start -a android.settings.SETTINGS; sleep 2' | Out-Null
+Call 'wait_screen' @{ mode = 'stable' } | Out-Null
+$truth = @([regex]::Matches((Call 'dump_hierarchy').Text, 'TextView "([^"]+)" id=title') | ForEach-Object { $_.Groups[1].Value })
+$page = Call 'screen_text'
+Add-Row 'ocr' 'screen_text reads the screen' (-not $page.Error -and $page.Text -match 'lines=\d\d') $page.Ms (($page.Text -split "\n")[0])
+$hit = @($truth | Where-Object { $page.Text -match ('(?m)^' + [regex]::Escape($_) + '  tap=') })
+Add-Row 'ocr' 'row titles read exactly' ($truth.Count -ge 3 -and $hit.Count -ge [math]::Ceiling($truth.Count * 0.8)) 0 "$($hit.Count)/$($truth.Count): missed $(($truth | Where-Object { $hit -notcontains $_ }) -join '; ')"
+if ($truth.Count -ge 2) {
+    $title = $truth[1]
+    Check 'ocr' 'find_text' 'find_text' @{ text = $title } $false '^[1-9] found'
+    Check 'ocr' 'find_text ignores case' 'find_text' @{ text = $title.ToUpper() } $false '^[1-9] found'
+    Check 'ocr' 'find_text in region without it' 'find_text' @{ text = $title; region = '0,0,100%,5%' } $false '^0 found'
+    $before = (Call 'dump_hierarchy').Text
+    Check 'ocr' 'click_text' 'click_text' @{ text = $title } $false '^clicked .* via uinput'
+    Start-Sleep -Seconds 2
+    Add-Row 'ocr' 'click_text opened the page' ((Call 'dump_hierarchy').Text -ne $before) 0 $title
+    Call 'press' @{ key = 'BACK' } | Out-Null
+}
+Check 'ocr' 'find_text absent' 'find_text' @{ text = 'zzz-nothing-here' } $false '^0 found'
+$watch = [Diagnostics.Stopwatch]::StartNew()
+$r = Call 'find_text' @{ text = 'zzz-nothing-here'; timeout = 3 }
+Add-Row 'ocr' 'find_text waits for its timeout' ($r.Text -match '^0 found' -and $watch.ElapsedMilliseconds -ge 3000 -and $watch.ElapsedMilliseconds -lt 6000) $watch.ElapsedMilliseconds $r.Text
+Check 'ocr' 'click_text absent' 'click_text' @{ text = 'zzz-nothing-here' } $true 'not on the screen'
+Check 'ocr' 'text required' 'find_text' @{} $true 'missing argument'
+Check 'ocr' 'bad instance' 'find_text' @{ text = 'a'; instance = -1 } $true 'instance'
+Check 'ocr' 'bad region' 'screen_text' @{ region = 'zz' } $true
+Check 'ocr' 'region 1x1' 'screen_text' @{ region = '0,0,1,1' } $false 'lines=0'
+$times = @(foreach ($i in 1..10) { (Call 'screen_text').Ms }) | Sort-Object
+Add-Row 'ocr' 'screen_text, median of 10' ($times[5] -lt 3000) $times[5] "min=$($times[0]) max=$($times[9])"
+Invoke-Adb 'am force-stop com.android.settings; input keyevent HOME; sleep 1' | Out-Null
 
 # rotation: uinput takes portrait coordinates, the tools take the current orientation
 $auto = Invoke-Adb 'settings get system accelerometer_rotation'
@@ -514,7 +546,8 @@ if ($start.Code -eq 0) {
     $listen = Invoke-Adb "ss -ltn | grep :$port"
     Add-Row 'http' 'listens on loopback only' ($listen -match '127\.0\.0\.1' -and $listen -notmatch '0\.0\.0\.0:8790') 0 $listen
     Test-Http 'touch over HTTP' 'POST' '/mcp' $token '{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"click","arguments":{"x":540,"y":1900}}}' 200 'via uinput'
-    $again = Invoke-Tool $cli @('start', '-s', $Serial, '--port', "$port")    Add-Row 'http' 'start twice restarts' ($again.Code -eq 0) 0 "exit=$($again.Code) $($again.Err)"
+    $again = Invoke-Tool $cli @('start', '-s', $Serial, '--port', "$port")
+    Add-Row 'http' 'start twice restarts' ($again.Code -eq 0) 0 "exit=$($again.Code) $($again.Err)"
     $stop = Invoke-Tool $cli @('stop', '-s', $Serial)
     Start-Sleep 1
     Add-Row 'http' 'stop' ($stop.Code -eq 0 -and (Http 'POST' '/mcp' $token $ping).Code -ne 200) 0 $stop.Out

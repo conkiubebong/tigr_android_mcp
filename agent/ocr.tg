@@ -1,0 +1,66 @@
+"""Text on the screen, read by tigr_ocr: list it, find it, wait for it."""
+
+import mem
+from android_mcp.region import Region, parse_region
+from agent.libc import now_ms
+from agent.screen import Frame, capture
+from tigr_ocr import Reader, TextLine
+from tigr_ocr.search import find
+from tigr_ocr.android.parallel import read_screen
+
+
+def _grey(frame: Frame, area: Region) -> bytearray:
+    out: bytearray = bytearray(area.w * area.h)
+    at: int = 0
+    base: int = frame.raw.address + frame.offset
+    for y in range(area.h):
+        source: int = base + ((area.y + y) * frame.width + area.x) * 4
+        for x in range(area.w):
+            pixel: int = mem.read_u32(source + x * 4)
+            out[at] = u8(((pixel & 255) * 77 + ((pixel >> 8) & 255) * 150 + ((pixel >> 16) & 255) * 29) >> 8)
+            at += 1
+    return out
+
+
+class Page:
+    area: Region
+    width: int
+    height: int
+    lines: list[TextLine]
+
+    def __init__(self, area: Region, width: int, height: int, lines: list[TextLine]) -> None:
+        self.area = area
+        self.width = width
+        self.height = height
+        self.lines = lines
+
+
+def read_page(reader: Reader, region: str, min_confidence: float) -> Page:
+    """One capture; line boxes are in screen pixels."""
+    frame: Frame = capture()
+    area: Region = parse_region(region, frame.width, frame.height)
+    grey: bytearray = _grey(frame, area)
+    frame.raw.free()
+    lines: list[TextLine] = read_screen(reader, grey, area.w, area.h, min_confidence)
+    for line in lines:
+        line.left += area.x
+        line.right += area.x
+        line.top += area.y
+        line.bottom += area.y
+    return Page(area, frame.width, frame.height, lines)
+
+
+def describe(line: TextLine) -> str:
+    return "".join([line.text, "  tap=", str((line.left + line.right) // 2), ",", str((line.top + line.bottom) // 2),
+                    " bounds=", str(line.left), ",", str(line.top), ",", str(line.right), ",", str(line.bottom)])
+
+
+def wait_text(reader: Reader, query: str, region: str, exact: bool, instance: int, timeout_ms: int) -> list[TextLine]:
+    """Read until more than `instance` lines hold `query`, or the time is up."""
+    if query == "":
+        raise ValueError("missing argument: text")
+    start: int = now_ms()
+    while True:
+        found: list[TextLine] = find(read_page(reader, region, 0.5).lines, query, exact)
+        if len(found) > instance or now_ms() - start >= timeout_ms:
+            return found

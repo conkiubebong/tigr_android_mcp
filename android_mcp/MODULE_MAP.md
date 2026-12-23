@@ -15,6 +15,7 @@
 | `agent/libc.tg` | the shared libc declarations |
 | `agent/display.tg` | screen size, rotation, command output |
 | `agent/screen.tg`, `stream.tg` | capture, templates, waiting for the screen |
+| `agent/ocr.tg` | screen text: grey frame, OCR, waiting for a string |
 | `agent/uinput.tg` | the virtual touch screen |
 | `agent/input.tg`, `apps.tg` | gestures, keys and text; apps and screen state |
 | `agent/http.tg` | HTTP transport |
@@ -26,7 +27,7 @@ The core imports nothing from `agent/` or `cli/`.
 
 ## Dependencies
 
-None.
+`tigr_ocr` (used by `agent/ocr.tg` and `agent/tigr_agent.tg`). The `android_mcp` package itself imports no module.
 
 ## Sources
 

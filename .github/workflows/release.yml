@@ -30,6 +30,11 @@ jobs:
           gh release download v0.2.37 --repo conkiubebong/Tigr --pattern '*-windows-x64-embeddable.zip' --dir "$env:RUNNER_TEMP/dm"
           Expand-Archive (Get-ChildItem "$env:RUNNER_TEMP/dm/*.zip")[0].FullName "$env:RUNNER_TEMP/dm/x"
           "$env:RUNNER_TEMP/dm/x" >> $env:GITHUB_PATH
+      - name: Get tigr_ocr
+        shell: pwsh
+        run: |
+          git clone --depth 1 --branch v0.1.0 https://github.com/conkiubebong/tigr_ocr "$env:RUNNER_TEMP/tigr_ocr"
+          "TIGR_OCR=$env:RUNNER_TEMP/tigr_ocr" >> $env:GITHUB_ENV
       - name: Build tigrmcp and the agents
         shell: pwsh
         run: ./tools/build.ps1

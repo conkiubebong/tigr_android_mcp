@@ -2,9 +2,10 @@
 
 An MCP server that runs on the Android phone, written in Tigr, with a small PC launcher
 (`tigrmcp`) that pushes and triggers it, in the way scrcpy does. It looks at the screen, finds
-elements and images, and touches the phone through a virtual multi-touch screen.
+elements, images and text (its own OCR), and touches the phone through a virtual multi-touch screen.
 
-No third-party `.so`, `.dex` or `.apk`, and no other Tigr module. The agent uses libc and the
+No third-party `.so`, `.dex` or `.apk`. The one Tigr module it needs is
+[tigr_ocr](https://github.com/conkiubebong/tigr_ocr). The agent uses libc and the
 commands every phone already has: `screencap`, `uiautomator`, `uinput`, `input`, `am`, `pm`.
 
 ## Speed
@@ -22,14 +23,16 @@ Median round trip through `tigrmcp run` over USB on a Samsung SM-G990E (Android 
 | `find_image` by name | 879 ms | 576 ms |
 | 100 KB request | 10.3 s | 22 ms |
 
-`dump_hierarchy` takes about 3 s: that time is spent inside Android's `uiautomator`.
+`dump_hierarchy` takes about 3 s: that time is spent inside Android's `uiautomator`. `screen_text` (v0.3.0) reads the
+same screen from pixels in 570 ms (median of 10, 479 to 647 ms, `tests/device_matrix.ps1`).
 
 ## Get it
 
 Download `tigrmcp-<version>-windows-x64.zip` from the
 [latest release](https://github.com/conkiubebong/tigr_android_mcp/releases/latest) and unzip it.
 
-Or build from source with DaoMai 0.2.37:
+Or build from source with DaoMai 0.2.37, with `tigr_ocr` cloned next to this repository (or
+`TIGR_OCR` set to its folder):
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File tools\build.ps1
@@ -55,7 +58,13 @@ It works the same over wireless debugging (`adb connect`).
 | `device_info` | | model, Android, ABI, screen size, orientation, touch backend |
 | `screenshot` | `region`, `scale` (1..8) | PNG image |
 | `dump_hierarchy` | `region`, `mode`, `contains`, `all`, `xml` | one line per node with tap point |
+| `screen_text` | `region`, `min_confidence` | every text line read from the pixels, with tap point |
+| `find_text` | `text`, `exact`, `instance`, `region`, `timeout` | where that text is |
+| `click_text` | as `find_text` | taps it |
 | `wait_screen` | `mode` (`change`, `stable`), `region`, `stable`, `timeout` | state and time taken |
+
+The text tools use OCR, so they work where `uiautomator dump` does not: games, canvases, video
+overlays, animating screens. They ignore letter case and allow one wrong letter in eight.
 
 ### Elements and images
 
@@ -166,6 +175,8 @@ and rotates the screen, so run it only on a phone you may touch.
 - The launcher is Windows x64 only.
 - `dump_hierarchy` and the element tools fail where `uiautomator dump` fails (animating screens,
   or another UiAutomation client such as uiautomator2 or Appium). Use images there.
+- The text tools read upright rendered text on a fairly plain background, not photographs or
+  rotated text. Look-alikes such as `l`, `I` and `1` can be confused.
 - `send_keys` sends ASCII only; Vietnamese and other non-ASCII text is refused.
 - `input` reports success even for an unknown key name, so check the screen after acting.
 - `find_image` does not scale or rotate the template. A difference concentrated in one small
