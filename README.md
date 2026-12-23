@@ -62,6 +62,9 @@ tigrmcp call -s <serial> save_template '{\"name\":\"ok\",\"region\":\"100,200,30
 tigrmcp call -s <serial> find_image '{\"name\":\"ok\",\"timeout_ms\":5000}'
 ```
 
+Windows PowerShell 5.1 splits a JSON argument that contains a space. Write such a call as
+`tigrmcp --% call -s <serial> type_text "{\"text\":\"hello world\"}"`.
+
 ## MCP over HTTP (Wi-Fi)
 
 ```powershell
@@ -97,6 +100,10 @@ See [the documentation](android_mcp/docs/README.md).
 - `find_image` does not scale or rotate the template. A difference concentrated in one small
   spot can be missed.
 - No video stream: `wait_screen` polls `screencap`.
+- Large requests are slow to parse: 20 KB takes about 0.4 s, 100 KB about 10 s. For a big
+  template use `save_template` and pass its `name` instead of `template_base64`.
+- `tests/device_matrix.ps1 -Serial <serial>` runs the on-device checks. It sends real input, so
+  run it only on a phone you may touch.
 - The armv7 agent was run on an arm64 phone only; `--wifi` and a real MCP client over HTTP are
   untested.
 - Anyone who can run `adb` against the phone can run the agent; it has the shell user's rights.
