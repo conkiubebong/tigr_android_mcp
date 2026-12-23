@@ -1,0 +1,87 @@
+from android_mcp.inputargs import quote_word, tap_command, swipe_command, long_press_command, key_command, key_name, text_commands
+
+
+def check(value: bool, name: str) -> None:
+    if not value:
+        raise ValueError("failed: " + name)
+
+
+def bad_key(key: str) -> bool:
+    try:
+        key_name(key)
+    except ValueError:
+        return True
+    return False
+
+
+def bad_text(text: str) -> bool:
+    try:
+        text_commands(text)
+    except ValueError:
+        return True
+    return False
+
+
+def bad_swipe(x1: int, y1: int, x2: int, y2: int, duration_ms: int) -> bool:
+    try:
+        swipe_command(x1, y1, x2, y2, duration_ms)
+    except ValueError:
+        return True
+    return False
+
+
+def test_quoting() -> None:
+    check(quote_word("") == "''", "empty word")
+    check(quote_word("a b;$(x)`y`\"") == "'a b;$(x)`y`\"'", "metacharacters stay quoted")
+    check(quote_word("a'b") == "'a'\\''b'", "single quote")
+    check(quote_word("';reboot;'") == "''\\'';reboot;'\\'''", "injection attempt")
+
+
+def test_gestures() -> None:
+    check(tap_command(0, 100000) == "input tap 0 100000", "tap")
+    check(swipe_command(1, 2, 3, 4, 300) == "input swipe 1 2 3 4 300", "swipe")
+    check(long_press_command(5, 6, 800) == "input swipe 5 6 5 6 800", "long press")
+    check(bad_swipe(-1, 0, 0, 0, 300), "negative x1")
+    check(bad_swipe(0, 100001, 0, 0, 300), "large y1")
+    check(bad_swipe(0, 0, -1, 0, 300), "negative x2")
+    check(bad_swipe(0, 0, 0, -1, 300), "negative y2")
+    check(bad_swipe(0, 0, 0, 0, 0), "zero duration")
+    check(bad_swipe(0, 0, 0, 0, 60001), "long duration")
+
+
+def test_keys() -> None:
+    check(key_name("home") == "KEYCODE_HOME", "lower case name")
+    check(key_name("KEYCODE_VOLUME_UP") == "KEYCODE_VOLUME_UP", "full name")
+    check(key_name("3") == "3", "numeric code")
+    check(key_command("back", False) == "input keyevent KEYCODE_BACK", "key command")
+    check(key_command("66", True) == "input keyevent --longpress 66", "long key")
+    for bad in ["", "0", "1000", "HOME;reboot", "a b", "$(x)", "-1", "HOME\n"]:
+        check(bad_key(bad), "rejects key " + bad)
+
+
+def test_text() -> None:
+    one: list[str] = text_commands("hi there")
+    check(len(one) == 1 and one[0] == "input text 'hi there'", "plain text")
+    quoted: list[str] = text_commands("it's")
+    check(quoted[0] == "input text 'it'\\''s'", "quoted text")
+    percent: list[str] = text_commands("100%sure")
+    check(len(percent) == 2 and percent[0] == "input text '100%'" and percent[1] == "input text 'sure'", "literal %s")
+    lines: list[str] = text_commands("a\n\tb\n")
+    check(len(lines) == 5, "line count")
+    check(lines[0] == "input text 'a'" and lines[1] == "input keyevent KEYCODE_ENTER", "enter")
+    check(lines[2] == "input keyevent KEYCODE_TAB" and lines[3] == "input text 'b'", "tab")
+    long: list[str] = text_commands("x" * 450)
+    check(len(long) == 3 and len(long[0]) == 213 and len(long[2]) == 63, "chunks")
+    for bad in ["", "caf" + chr(233), chr(128512), "a\rb", "ok" + chr(27), "y" * 4001]:
+        check(bad_text(bad), "rejects text")
+
+
+def main() -> None:
+    test_quoting()
+    test_gestures()
+    test_keys()
+    test_text()
+    print("input tests passed")
+
+
+main()

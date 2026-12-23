@@ -1,0 +1,295 @@
+"""Pure HTTP/1.1 request parsing and access checks for the MCP Streamable HTTP endpoint.
+
+No sockets and no externs, so it is tested on the host. Every rejection is an HTTP status in
+`HttpRequest.status`; 0 means the request may proceed.
+"""
+
+MAX_HEAD: int = 8192
+MAX_BODY: int = 1048576
+MIN_TOKEN: int = 16
+_MAX_HEADERS: int = 64
+_NAME_CHARS: str = "!#$%&'*+-.^_`|~0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+
+
+class HttpRequest:
+    status: int
+    method: str
+    path: str
+    authorization: str
+    origin: str
+    has_origin: bool
+    length: int
+    expects_continue: bool
+
+    def __init__(self) -> None:
+        self.status = 0
+        self.method = ""
+        self.path = ""
+        self.authorization = ""
+        self.origin = ""
+        self.has_origin = False
+        self.length = -1
+        self.expects_continue = False
+
+
+def token_ok(token: str) -> bool:
+    """A usable server token: at least MIN_TOKEN visible ASCII characters."""
+    if len(token) < MIN_TOKEN:
+        return False
+    for ch in token:
+        if ord(ch) <= 32 or ord(ch) >= 127:
+            return False
+    return True
+
+
+def same_secret(expected: str, given: str) -> bool:
+    """Compare without stopping at the first difference; time depends on len(expected) only."""
+    size: int = len(given)
+    diff: int = len(expected) ^ size
+    for i in range(len(expected)):
+        other: int = ord(given[i % size]) if size > 0 else 0
+        diff = diff | (ord(expected[i]) ^ other)
+    return diff == 0
+
+
+def authorized(header: str, token: str) -> bool:
+    if not token_ok(token) or len(header) < 7 or header[0:7].lower() != "bearer ":
+        return False
+    return same_secret(token, header[7:len(header)].strip())
+
+
+def _digits(text: str) -> bool:
+    if len(text) == 0:
+        return False
+    for ch in text:
+        if ch < "0" or ch > "9":
+            return False
+    return True
+
+
+def origin_allowed(origin: str) -> bool:
+    """Only pages served from this machine's loopback, on any port."""
+    text: str = origin.lower()
+    for scheme in ["http://", "https://"]:
+        for host in ["127.0.0.1", "localhost", "[::1]"]:
+            base: str = scheme + host
+            if text == base:
+                return True
+            if len(text) > len(base) + 1 and text[0:len(base) + 1] == base + ":":
+                return _digits(text[len(base) + 1:len(text)])
+    return False
+
+
+def parse_ipv4(text: str) -> list[int]:
+    """Four octets of a dotted address; "" and "localhost" mean 127.0.0.1."""
+    if text == "" or text == "localhost":
+        return [127, 0, 0, 1]
+    octets: list[int] = []
+    for part in text.split("."):
+        if not _digits(part) or len(part) > 3 or int(part) > 255:
+            raise ValueError("bind address must be dotted IPv4: " + text)
+        octets.append(int(part))
+    if len(octets) != 4:
+        raise ValueError("bind address must be dotted IPv4: " + text)
+    return octets
+
+
+def find_head_end(data: bytearray, start: int = 0) -> int:
+    """Index just past the blank line that ends the headers, or -1."""
+    i: int = max(3, start)
+    while i < len(data):
+        if int(data[i]) == 10 and int(data[i - 1]) == 13 and int(data[i - 2]) == 10 and int(data[i - 3]) == 13:
+            return i + 1
+        i += 1
+    return -1
+
+
+def _lines(data: bytearray, end: int) -> list[str]:
+    """CRLF lines of the head, one char per octet. A bare CR, LF or control octet raises."""
+    lines: list[str] = []
+    parts: list[str] = []
+    i: int = 0
+    while i < end:
+        octet: int = int(data[i])
+        if octet == 13:
+            if i + 1 >= end or int(data[i + 1]) != 10:
+                raise ValueError("bare CR")
+            lines.append("".join(parts))
+            parts = []
+            i += 2
+            continue
+        if (octet < 32 and octet != 9) or octet == 127:
+            raise ValueError("control character")
+        parts.append(chr(octet))
+        i += 1
+    return lines
+
+
+def _name_ok(name: str) -> bool:
+    if len(name) == 0:
+        return False
+    for ch in name:
+        if ch not in _NAME_CHARS:
+            return False
+    return True
+
+
+def _refused(status: int) -> HttpRequest:
+    request: HttpRequest = HttpRequest()
+    request.status = status
+    return request
+
+
+def parse_head(data: bytearray, end: int) -> HttpRequest:
+    """Parse data[0:end], the request line and headers including the blank line."""
+    if end > MAX_HEAD:
+        return _refused(431)
+    try:
+        lines: list[str] = _lines(data, end)
+    except ValueError:
+        return _refused(400)
+    if len(lines) < 2 or lines[len(lines) - 1] != "":
+        return _refused(400)
+    if len(lines) - 2 > _MAX_HEADERS:
+        return _refused(431)
+    words: list[str] = lines[0].split(" ")
+    if len(words) != 3 or not _name_ok(words[0]) or len(words[1]) == 0:
+        return _refused(400)
+    if words[2] != "HTTP/1.1" and words[2] != "HTTP/1.0":
+        return _refused(505)
+    request: HttpRequest = HttpRequest()
+    request.method = words[0]
+    request.path = words[1]
+    has_auth: bool = False
+    for k in range(1, len(lines) - 1):
+        line: str = lines[k]
+        colon: int = line.find(":")
+        if colon < 1 or not _name_ok(line[0:colon]):
+            return _refused(400)
+        name: str = line[0:colon].lower()
+        value: str = line[colon + 1:len(line)].strip()
+        if name == "content-length":
+            if request.length >= 0 or not _digits(value):
+                return _refused(400)
+            if len(value) > 9 or int(value) > MAX_BODY:
+                return _refused(413)
+            request.length = int(value)
+        elif name == "transfer-encoding":
+            return _refused(501)
+        elif name == "authorization":
+            if has_auth:
+                return _refused(400)
+            has_auth = True
+            request.authorization = value
+        elif name == "origin":
+            if request.has_origin:
+                return _refused(400)
+            request.has_origin = True
+            request.origin = value
+        elif name == "expect":
+            request.expects_continue = value.lower() == "100-continue"
+    return request
+
+
+def check_request(request: HttpRequest, token: str) -> int:
+    """0 to accept, else the status to answer. Origin and token come before path and method."""
+    if request.status != 0:
+        return request.status
+    if request.has_origin and not origin_allowed(request.origin):
+        return 403
+    if not authorized(request.authorization, token):
+        return 401
+    if request.path != "/mcp":
+        return 404
+    if request.method != "POST":
+        return 405
+    if request.length < 0:
+        return 411
+    if request.length == 0:
+        return 400
+    return 0
+
+
+def decode_utf8(data: bytearray) -> str:
+    """Strict UTF-8; raises ValueError."""
+    parts: list[str] = []
+    n: int = len(data)
+    i: int = 0
+    while i < n:
+        first: int = int(data[i])
+        if first < 128:
+            parts.append(chr(first))
+            i += 1
+            continue
+        extra: int = 1
+        low: int = 128
+        if first >= 194 and first <= 223:
+            extra = 1
+        elif first >= 224 and first <= 239:
+            extra = 2
+            low = 2048
+        elif first >= 240 and first <= 244:
+            extra = 3
+            low = 65536
+        else:
+            raise ValueError("invalid UTF-8")
+        if i + extra >= n:
+            raise ValueError("invalid UTF-8")
+        code: int = first & (63 >> extra)
+        for k in range(1, extra + 1):
+            octet: int = int(data[i + k])
+            if (octet & 192) != 128:
+                raise ValueError("invalid UTF-8")
+            code = (code << 6) | (octet & 63)
+        if code < low or code > 1114111 or (code >= 55296 and code <= 57343):
+            raise ValueError("invalid UTF-8")
+        parts.append(chr(code))
+        i += extra + 1
+    return "".join(parts)
+
+
+def encode_utf8(text: str) -> bytearray:
+    out: bytearray = bytearray(0)
+    for ch in text:
+        code: int = ord(ch)
+        if code < 128:
+            out.append(u8(code))
+        elif code < 2048:
+            out.append(u8(192 | (code >> 6)))
+            out.append(u8(128 | (code & 63)))
+        elif code < 65536:
+            out.append(u8(224 | (code >> 12)))
+            out.append(u8(128 | ((code >> 6) & 63)))
+            out.append(u8(128 | (code & 63)))
+        else:
+            out.append(u8(240 | (code >> 18)))
+            out.append(u8(128 | ((code >> 12) & 63)))
+            out.append(u8(128 | ((code >> 6) & 63)))
+            out.append(u8(128 | (code & 63)))
+    return out
+
+
+def body_line(body: bytearray) -> str:
+    """The body as one JSON-RPC line: raw CR/LF are only legal as JSON whitespace."""
+    return decode_utf8(body).replace("\r", " ").replace("\n", " ")
+
+
+def _reason(status: int) -> str:
+    codes: list[int] = [200, 202, 400, 401, 403, 404, 405, 408, 411, 413, 431, 500, 501, 505]
+    names: list[str] = ["OK", "Accepted", "Bad Request", "Unauthorized", "Forbidden", "Not Found", "Method Not Allowed", "Request Timeout", "Length Required", "Content Too Large", "Request Header Fields Too Large", "Internal Server Error", "Not Implemented", "HTTP Version Not Supported"]
+    for i in range(len(codes)):
+        if codes[i] == status:
+            return names[i]
+    return "Error"
+
+
+def response_head(status: int, length: int) -> str:
+    """Status line and headers; `length` is the body size in bytes. Connections are not reused."""
+    extra: str = ""
+    if status == 401:
+        extra = "WWW-Authenticate: Bearer\r\n"
+    elif status == 405:
+        extra = "Allow: POST\r\n"
+    if length > 0:
+        extra = extra + "Content-Type: application/json\r\n"
+    return "HTTP/1.1 " + str(status) + " " + _reason(status) + "\r\n" + extra + "Content-Length: " + str(length) + "\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"

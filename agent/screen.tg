@@ -1,0 +1,131 @@
+"""Screen capture, region screenshots, templates and image search on the phone."""
+
+import mem
+from android_mcp.region import Region, parse_region
+from android_mcp.png import encode_png
+from android_mcp.pngread import Picture, read_png
+from android_mcp.match import Match, find_matches
+from agent.libc import Buffer, load_file, write_file, shell, temp_path, now_ms
+
+_TEMPLATES: str = "/data/local/tmp/tigr-templates"
+
+
+class Frame:
+    """One screencap: RGBA pixels in mapped memory."""
+    raw: Buffer
+    width: int
+    height: int
+    offset: int
+
+    def __init__(self, raw: Buffer, width: int, height: int, offset: int) -> None:
+        self.raw = raw
+        self.width = width
+        self.height = height
+        self.offset = offset
+
+
+def capture() -> Frame:
+    path: str = temp_path(".raw")
+    if not shell("screencap > " + path + " 2>/dev/null"):
+        shell("rm -f " + path)
+        raise OSError("screencap failed")
+    # Unlinked as soon as it is open: no screenshot stays on the phone.
+    raw: Buffer = load_file(path, True)
+    if raw.size >= 16:
+        width: int = mem.read_u32(raw.address)
+        height: int = mem.read_u32(raw.address + 4)
+        layout: int = mem.read_u32(raw.address + 8)
+        offset: int = raw.size - width * height * 4
+        if (layout == 1 or layout == 2) and (offset == 12 or offset == 16):
+            return Frame(raw, width, height, offset)
+    raw.free()
+    raise OSError("unsupported screencap output")
+
+
+class Shot:
+    png: bytearray
+    area: Region
+    width: int
+    height: int
+
+    def __init__(self, png: bytearray, area: Region, width: int, height: int) -> None:
+        self.png = png
+        self.area = area
+        self.width = width
+        self.height = height
+
+
+def take_shot(region: str, scale: int) -> Shot:
+    if scale < 1 or scale > 8:
+        raise ValueError("scale must be 1..8")
+    frame: Frame = capture()
+    area: Region = parse_region(region, frame.width, frame.height)
+    width: int = max(1, area.w // scale)
+    height: int = max(1, area.h // scale)
+    rows: bytearray = bytearray((1 + width * 3) * height)
+    at: int = 0
+    base: int = frame.raw.address + frame.offset
+    for y in range(height):
+        at += 1
+        source: int = base + ((area.y + y * scale) * frame.width + area.x) * 4
+        for x in range(width):
+            pixel: int = mem.read_u32(source + x * scale * 4)
+            rows[at] = u8(pixel & 255)
+            rows[at + 1] = u8((pixel >> 8) & 255)
+            rows[at + 2] = u8((pixel >> 16) & 255)
+            at += 3
+    frame.raw.free()
+    return Shot(encode_png(rows, width, height), area, frame.width, frame.height)
+
+
+def _template_path(name: str) -> str:
+    if len(name) < 1 or len(name) > 64:
+        raise ValueError("template name must be 1..64 characters")
+    for ch in name:
+        if "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-".find(ch) < 0:
+            raise ValueError("template name may use letters, digits, _ and -")
+    return _TEMPLATES + "/" + name + ".png"
+
+
+def save_template(name: str, region: str) -> str:
+    path: str = _template_path(name)
+    if region.strip() == "":
+        raise ValueError("save_template needs a region")
+    shot: Shot = take_shot(region, 1)
+    shell("mkdir -p " + _TEMPLATES)
+    write_file(path, shot.png)
+    return "saved template " + name + " " + str(shot.area.w) + "x" + str(shot.area.h)
+
+
+def load_template(name: str) -> Picture:
+    data: Buffer = load_file(_template_path(name))
+    octets: bytearray = data.copy()
+    data.free()
+    return read_png(octets)
+
+
+def _search(picture: Picture, region: str, tolerance: int, limit: int) -> str:
+    """Match lines, or "" when the template is not on the screen."""
+    frame: Frame = capture()
+    area: Region = parse_region(region, frame.width, frame.height)
+    everything: bytearray = frame.raw.copy()
+    pixels: bytearray = everything[frame.offset:len(everything)]
+    frame.raw.free()
+    found: list[Match] = find_matches(pixels, frame.width, frame.height, 4, picture.pixels, picture.width, picture.height, area, tolerance, limit)
+    lines: list[str] = []
+    for item in found:
+        lines.append("tap=" + str(item.cx) + "," + str(item.cy) + " bounds=" + str(item.x) + "," + str(item.y) + "," + str(picture.width) + "," + str(picture.height) + " score=" + str(item.score))
+    return "\n".join(lines)
+
+
+def find_image(picture: Picture, region: str, tolerance: int, limit: int, timeout_ms: int) -> str:
+    """Search once, or again until it appears when `timeout_ms` is set."""
+    if tolerance < 0 or tolerance > 255 or limit < 1 or limit > 50 or timeout_ms < 0 or timeout_ms > 120000:
+        raise ValueError("tolerance 0..255, max_results 1..50, timeout_ms 0..120000")
+    start: int = now_ms()
+    while True:
+        result: str = _search(picture, region, tolerance, limit)
+        if result != "":
+            return result
+        if now_ms() - start >= timeout_ms:
+            return "not found after " + str(now_ms() - start) + " ms"

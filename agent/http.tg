@@ -1,0 +1,198 @@
+"""MCP Streamable HTTP transport for the on-phone server (android-arm64 and armv7), libc only.
+
+    serve_http(bind, port, token, handle)    never returns
+
+`handle` takes one JSON-RPC line and returns the reply, or "" for a notification (202).
+One client at a time; every response closes the connection. No SSE: GET answers 405.
+"""
+
+import mem
+from agent.libc import c_mmap, c_clock_gettime, c_close
+from android_mcp.httpreq import HttpRequest, MAX_HEAD, token_ok, parse_ipv4, find_head_end, parse_head, check_request, body_line, encode_utf8, response_head
+
+DEFAULT_BIND: str = "127.0.0.1"
+_READ_MS: int = 10000
+_WRITE_MS: int = 30000
+_DRAIN_MS: int = 1000
+_CHUNK: int = 65536
+
+# One source for both ABIs (DaoMai 0.2.37): on armv7 an `int` in an extern signature is 64-bit
+# and garbles the registers, so these use i32 and usize. Heap pointers on arm64 are tagged and
+# do not fit `int`, so the scratch block comes from mmap. No `str` crosses an extern.
+@extern("C", dll="libc.so", name="socket")
+def _socket(family: i32, kind: i32, protocol: i32) -> i32: pass
+@extern("C", dll="libc.so", name="setsockopt")
+def _setsockopt(fd: i32, level: i32, name: i32, value: usize, size: i32) -> i32: pass
+@extern("C", dll="libc.so", name="bind")
+def _bind(fd: i32, address: usize, size: i32) -> i32: pass
+@extern("C", dll="libc.so", name="listen")
+def _listen(fd: i32, backlog: i32) -> i32: pass
+@extern("C", dll="libc.so", name="accept4")
+def _accept4(fd: i32, address: usize, size: usize, flags: i32) -> i32: pass
+@extern("C", dll="libc.so", name="poll")
+def _poll(fds: usize, count: i32, timeout: i32) -> i32: pass
+@extern("C", dll="libc.so", name="recv")
+def _recv(fd: i32, data: usize, count: usize, flags: i32) -> i32: pass
+@extern("C", dll="libc.so", name="send")
+def _send(fd: i32, data: usize, count: usize, flags: i32) -> i32: pass
+@extern("C", dll="libc.so", name="shutdown")
+def _shutdown(fd: i32, how: i32) -> i32: pass
+
+# scratch offsets
+_ADDRESS: int = 0
+_OPTION: int = 32
+_POLLFD: int = 48
+_TIME: int = 64
+_DATA: int = 128
+
+
+def _scratch() -> int:
+    # PROT_READ|WRITE, MAP_PRIVATE|MAP_ANONYMOUS
+    return int(c_mmap(usize(0), usize(_DATA + _CHUNK), i32(3), i32(34), i32(-1), usize(0)))
+
+
+def _now_ms(s: int) -> int:
+    mem.write_u64(s + _TIME, 0)
+    mem.write_u64(s + _TIME + 8, 0)
+    c_clock_gettime(i32(1), usize(s + _TIME))
+    # timespec is {u32, u32} on armv7 and {u64, u64} on arm64: one of +4 / +8 is zero.
+    nanos: int = mem.read_u32(s + _TIME + 4) + mem.read_u32(s + _TIME + 8)
+    return mem.read_u32(s + _TIME) * 1000 + nanos // 1000000
+
+
+def _wait(s: int, fd: int, events: int, deadline: int) -> bool:
+    """True when fd is ready before the deadline."""
+    left: int = deadline - _now_ms(s)
+    if left <= 0:
+        return False
+    mem.write_u32(s + _POLLFD, fd)
+    mem.write_u16(s + _POLLFD + 4, events)
+    mem.write_u16(s + _POLLFD + 6, 0)
+    return int(_poll(usize(s + _POLLFD), i32(1), i32(left))) > 0
+
+
+def _receive(s: int, fd: int, data: bytearray, limit: int, deadline: int) -> bool:
+    """Append up to `limit` bytes. False on timeout, error or end of stream."""
+    if not _wait(s, fd, 1, deadline):
+        return False
+    n: int = int(_recv(i32(fd), usize(s + _DATA), usize(min(limit, _CHUNK)), i32(64)))
+    if n <= 0:
+        return False
+    for i in range(n):
+        data.append(u8(mem.read_u8(s + _DATA + i)))
+    return True
+
+
+def _transmit(s: int, fd: int, data: bytearray, deadline: int) -> bool:
+    total: int = len(data)
+    sent: int = 0
+    while sent < total:
+        size: int = min(total - sent, _CHUNK)
+        for i in range(size):
+            mem.write_u8(s + _DATA + i, int(data[sent + i]))
+        done: int = 0
+        while done < size:
+            if not _wait(s, fd, 4, deadline):
+                return False
+            # MSG_DONTWAIT | MSG_NOSIGNAL
+            n: int = int(_send(i32(fd), usize(s + _DATA + done), usize(size - done), i32(16448)))
+            if n <= 0:
+                return False
+            done += n
+        sent += size
+    return True
+
+
+def _answer(s: int, fd: int, status: int, body: bytearray) -> None:
+    deadline: int = _now_ms(s) + _WRITE_MS
+    if _transmit(s, fd, encode_utf8(response_head(status, len(body))), deadline):
+        _transmit(s, fd, body, deadline)
+
+
+def _exchange(s: int, fd: int, token: str, handle: Callable[[str], str]) -> None:
+    """Read one request and answer it. The read deadline covers the whole request."""
+    deadline: int = _now_ms(s) + _READ_MS
+    data: bytearray = bytearray(0)
+    end: int = -1
+    while end < 0:
+        if len(data) >= MAX_HEAD:
+            _answer(s, fd, 431, bytearray(0))
+            return
+        seen: int = len(data)
+        if not _receive(s, fd, data, MAX_HEAD - seen, deadline):
+            if seen > 0:
+                _answer(s, fd, 408, bytearray(0))
+            return
+        end = find_head_end(data, seen)
+    request: HttpRequest = parse_head(data, end)
+    status: int = check_request(request, token)
+    if status != 0:
+        _answer(s, fd, status, bytearray(0))
+        return
+    body: bytearray = bytearray(0)
+    for i in range(end, min(len(data), end + request.length)):
+        body.append(data[i])
+    if request.expects_continue and len(body) < request.length:
+        _transmit(s, fd, encode_utf8("HTTP/1.1 100 Continue\r\n\r\n"), deadline)
+    while len(body) < request.length:
+        if not _receive(s, fd, body, request.length - len(body), deadline):
+            _answer(s, fd, 408, bytearray(0))
+            return
+    reply: str = ""
+    try:
+        line: str = body_line(body)
+    except ValueError:
+        _answer(s, fd, 400, bytearray(0))
+        return
+    try:
+        reply = handle(line)
+    except (ValueError, OSError):
+        _answer(s, fd, 500, bytearray(0))
+        return
+    if reply == "":
+        _answer(s, fd, 202, bytearray(0))
+    else:
+        _answer(s, fd, 200, encode_utf8(reply))
+
+
+def _finish(s: int, fd: int) -> None:
+    """Half-close and drain, so unread input does not reset the connection before the reply."""
+    _shutdown(i32(fd), i32(1))
+    deadline: int = _now_ms(s) + _DRAIN_MS
+    while _wait(s, fd, 1, deadline):
+        if int(_recv(i32(fd), usize(s + _DATA), usize(_CHUNK), i32(64))) <= 0:
+            break
+    c_close(i32(fd))
+
+
+def serve_http(bind: str, port: int, token: str, handle: Callable[[str], str]) -> None:
+    """Listen on bind:port ("" is 127.0.0.1) and serve POST /mcp until the process is killed."""
+    if not token_ok(token):
+        raise ValueError("token must be at least 16 visible ASCII characters")
+    if port < 1 or port > 65535:
+        raise ValueError("port must be 1..65535")
+    octets: list[int] = parse_ipv4(bind)
+    s: int = _scratch()
+    # AF_INET, SOCK_STREAM | SOCK_CLOEXEC: the agent runs shell commands.
+    listener: int = int(_socket(i32(2), i32(524289), i32(0)))
+    if listener < 0:
+        raise OSError("socket failed")
+    mem.write_u32(s + _OPTION, 1)
+    _setsockopt(i32(listener), i32(1), i32(2), usize(s + _OPTION), i32(4))
+    mem.write_u64(s + _ADDRESS, 0)
+    mem.write_u64(s + _ADDRESS + 8, 0)
+    mem.write_u16(s + _ADDRESS, 2)
+    mem.write_u8(s + _ADDRESS + 2, port >> 8)
+    mem.write_u8(s + _ADDRESS + 3, port & 255)
+    for i in range(4):
+        mem.write_u8(s + _ADDRESS + 4 + i, octets[i])
+    if int(_bind(i32(listener), usize(s + _ADDRESS), i32(16))) != 0 or int(_listen(i32(listener), i32(8))) != 0:
+        c_close(i32(listener))
+        raise OSError("cannot listen on " + (bind if bind != "" else DEFAULT_BIND) + ":" + str(port))
+    while True:
+        fd: int = int(_accept4(i32(listener), usize(0), usize(0), i32(524288)))
+        if fd < 0:
+            _poll(usize(0), i32(0), i32(100))
+            continue
+        _exchange(s, fd, token, handle)
+        _finish(s, fd)

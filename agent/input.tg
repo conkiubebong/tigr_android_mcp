@@ -1,0 +1,45 @@
+"""Touch, key and text input through Android's built-in `input` command (shell user).
+
+Every function returns a short result line and raises ValueError (bad argument, nothing
+was sent) or OSError (the command failed). Coordinates are screen pixels.
+"""
+
+from android_mcp.inputargs import tap_command, swipe_command, long_press_command, key_command, key_name, text_commands
+from agent.libc import c_system
+
+
+
+def _run(command: str) -> None:
+    # The redirects keep the child off the MCP stdin and stdout streams.
+    status: int = int(c_system(command + " </dev/null >/dev/null 2>&1"))
+    if status != 0:
+        raise OSError("input command failed (wait status " + str(status) + ")")
+
+
+def tap(x: int, y: int) -> str:
+    _run(tap_command(x, y))
+    return "tapped " + str(x) + "," + str(y)
+
+
+def swipe(x1: int, y1: int, x2: int, y2: int, duration_ms: int = 300) -> str:
+    _run(swipe_command(x1, y1, x2, y2, duration_ms))
+    return "swiped " + str(x1) + "," + str(y1) + " to " + str(x2) + "," + str(y2) + " in " + str(duration_ms) + " ms"
+
+
+def long_press(x: int, y: int, duration_ms: int = 800) -> str:
+    _run(long_press_command(x, y, duration_ms))
+    return "long-pressed " + str(x) + "," + str(y) + " for " + str(duration_ms) + " ms"
+
+
+def key_event(key: str, long_press: bool = False) -> str:
+    """`key` is a name (HOME, BACK, KEYCODE_ENTER) or a numeric key code."""
+    _run(key_command(key, long_press))
+    return ("long-pressed " if long_press else "pressed ") + key_name(key)
+
+
+def type_text(text: str) -> str:
+    """Type into the focused field. All characters are checked before anything is sent."""
+    commands: list[str] = text_commands(text)
+    for command in commands:
+        _run(command)
+    return "typed " + str(len(text)) + " characters"

@@ -1,187 +1,25 @@
 """tigr-agent: the MCP server that runs on the phone (Android shell user).
 
     tigr-agent --stdio                                   MCP over stdin/stdout
+    tigr-agent http [--token-file F] [--port P] [--bind A]   MCP over HTTP
     tigr-agent info
+    tigr-agent call TOOL [JSON]                          one tool, text result
     tigr-agent shot --out FILE [--region R] [--scale N]
     tigr-agent dump [--region R] [--mode M] [--contains T] [--all]
 """
 
 import sys
-import mem
-from android_mcp.region import Region, parse_region
 from android_mcp.uidump import parse_nodes, format_nodes
-from android_mcp.png import encode_png
+from android_mcp.region import Region, parse_region
+from android_mcp.pngread import Picture, read_png
+from agent.libc import Buffer, alloc, load_file, write_file, write_text, shell, quote, temp_path, c_read
+from agent.screen import Frame, Shot, capture, take_shot, save_template, load_template, find_image
+from agent.stream import Wait, RegionWatch
+from agent.input import tap, swipe, long_press, key_event, type_text
+from agent.http import serve_http
 from tigr_json import JsonObject, parse_object
 
-VERSION: str = "0.1.0"
-_MAX_FILE: int = 67108864
-
-# android-arm64 (DaoMai 0.2.37): a `str` argument corrupts the arguments after it, so a
-# str may only be the sole parameter. Paths go through strdup first.
-@extern("C", dll="libc.so", name="system")
-def _system(command: str) -> i32: pass
-@extern("C", dll="libc.so", name="open")
-def _open(path: int, flags: int) -> i32: pass
-@extern("C", dll="libc.so", name="creat")
-def _creat(path: int, mode: int) -> i32: pass
-@extern("C", dll="libc.so", name="close")
-def _close(fd: int) -> i32: pass
-@extern("C", dll="libc.so", name="read")
-def _read(fd: int, data: int, count: int) -> int: pass
-@extern("C", dll="libc.so", name="write")
-def _write(fd: int, data: int, count: int) -> int: pass
-@extern("C", dll="libc.so", name="calloc")
-def _calloc(count: int, size: int) -> int: pass
-@extern("C", dll="libc.so", name="free")
-def _free(data: int) -> None: pass
-@extern("C", dll="libc.so", name="getpid")
-def _getpid() -> i32: pass
-@extern("C", dll="libc.so", name="strdup")
-def _strdup(text: str) -> int: pass
-@extern("C", dll="libc.so", name="strlen")
-def _strlen(text: str) -> int: pass
-@extern("C", dll="libc.so", name="memcpy")
-def _memcpy_in(dst: int, src: bytearray, count: int) -> int: pass
-
-
-def _emit(fd: int, data: int, count: int) -> None:
-    sent: int = 0
-    while sent < count:
-        n: int = _write(fd, data + sent, count - sent)
-        if n <= 0:
-            raise OSError("write failed")
-        sent += n
-
-
-def _say(text: str, fd: int = 1) -> None:
-    line: str = text + "\n"
-    ptr: int = _strdup(line)
-    _emit(fd, ptr, _strlen(line))
-    _free(ptr)
-
-
-def _temp(suffix: str) -> str:
-    return "/data/local/tmp/tigr-" + str(int(_getpid())) + suffix
-
-
-def _word(value: str) -> str:
-    return "'" + value.replace("'", "'\\''") + "'"
-
-
-def _shell(command: str) -> bool:
-    return int(_system(command)) == 0
-
-
-class _Buffer:
-    ptr: int
-    size: int
-
-    def __init__(self, ptr: int, size: int) -> None:
-        self.ptr = ptr
-        self.size = size
-
-
-def _load(path: str) -> _Buffer:
-    """Read a whole file into C memory and delete it."""
-    name: int = _strdup(path)
-    fd: int = int(_open(name, 0))
-    _free(name)
-    if fd < 0:
-        raise OSError("cannot open " + path)
-    capacity: int = 1048576
-    ptr: int = _calloc(1, capacity)
-    size: int = 0
-    while True:
-        if size == capacity:
-            if capacity >= _MAX_FILE:
-                raise OSError("file is too large: " + path)
-            bigger: int = _calloc(1, capacity * 2)
-            for i in range(size):
-                mem.write_u8(bigger + i, mem.read_u8(ptr + i))
-            _free(ptr)
-            ptr = bigger
-            capacity *= 2
-        n: int = _read(fd, ptr + size, capacity - size)
-        if n <= 0:
-            break
-        size += n
-    _close(fd)
-    _system("rm -f " + path)
-    return _Buffer(ptr, size)
-
-
-class _Screen:
-    pixels: _Buffer
-    width: int
-    height: int
-    offset: int
-
-    def __init__(self, pixels: _Buffer, width: int, height: int, offset: int) -> None:
-        self.pixels = pixels
-        self.width = width
-        self.height = height
-        self.offset = offset
-
-
-def _capture() -> _Screen:
-    path: str = _temp(".raw")
-    if not _shell("screencap > " + path + " 2>/dev/null"):
-        raise OSError("screencap failed")
-    raw: _Buffer = _load(path)
-    if raw.size < 16:
-        raise OSError("screencap returned no image")
-    width: int = mem.read_u32(raw.ptr)
-    height: int = mem.read_u32(raw.ptr + 4)
-    layout: int = mem.read_u32(raw.ptr + 8)
-    offset: int = raw.size - width * height * 4
-    if (layout != 1 and layout != 2) or (offset != 12 and offset != 16):
-        _free(raw.ptr)
-        raise OSError("unsupported screencap format " + str(layout) + " " + str(width) + "x" + str(height))
-    return _Screen(raw, width, height, offset)
-
-
-class Shot:
-    png: bytearray
-    area: Region
-    width: int
-    height: int
-
-    def __init__(self, png: bytearray, area: Region, width: int, height: int) -> None:
-        self.png = png
-        self.area = area
-        self.width = width
-        self.height = height
-
-
-def take_shot(region: str, scale: int) -> Shot:
-    if scale < 1 or scale > 8:
-        raise ValueError("scale must be 1..8")
-    screen: _Screen = _capture()
-    area: Region = parse_region(region, screen.width, screen.height)
-    width: int = max(1, area.w // scale)
-    height: int = max(1, area.h // scale)
-    rows: bytearray = bytearray((1 + width * 3) * height)
-    at: int = 0
-    base: int = screen.pixels.ptr + screen.offset
-    for y in range(height):
-        at += 1
-        source: int = base + ((area.y + y * scale) * screen.width + area.x) * 4
-        for x in range(width):
-            pixel: int = mem.read_u32(source + x * scale * 4)
-            rows[at] = u8(pixel & 255)
-            rows[at + 1] = u8((pixel >> 8) & 255)
-            rows[at + 2] = u8((pixel >> 16) & 255)
-            at += 3
-    _free(screen.pixels.ptr)
-    return Shot(encode_png(rows, width, height), area, screen.width, screen.height)
-
-
-def _property(name: str) -> str:
-    path: str = _temp(".prop")
-    _system("getprop " + name + " > " + path)
-    data: _Buffer = _load(path)
-    text: str = _text(data).strip()
-    return text
+VERSION: str = "0.2.0"
 
 
 def _utf8(data: bytearray) -> str:
@@ -203,35 +41,58 @@ def _utf8(data: bytearray) -> str:
     return "".join(parts)
 
 
-def _text(data: _Buffer) -> str:
-    """Decode UTF-8 from C memory and free it."""
-    octets: bytearray = bytearray(data.size)
-    for i in range(data.size):
-        octets[i] = u8(mem.read_u8(data.ptr + i))
-    _free(data.ptr)
+def _file_text(path: str) -> str:
+    data: Buffer = load_file(path, True)
+    octets: bytearray = data.copy()
+    data.free()
     return _utf8(octets)
 
+
+def _screen_size() -> list[int]:
+    frame: Frame = capture()
+    size: list[int] = [frame.width, frame.height]
+    frame.raw.free()
+    return size
+
+
+def _property(name: str) -> str:
+    path: str = temp_path(".prop")
+    shell("getprop " + name + " > " + path)
+    return _file_text(path).strip()
+
+
 def device_info() -> str:
-    screen: _Screen = _capture()
-    _free(screen.pixels.ptr)
+    size: list[int] = _screen_size()
     return ("model=" + _property("ro.product.model")
             + "\nandroid=" + _property("ro.build.version.release")
             + "\nsdk=" + _property("ro.build.version.sdk")
             + "\nabi=" + _property("ro.product.cpu.abi")
-            + "\nscreen=" + str(screen.width) + "x" + str(screen.height)
+            + "\nscreen=" + str(size[0]) + "x" + str(size[1])
             + "\nagent=" + VERSION)
 
 
 def ui_dump(region: str, mode: str, contains: str, everything: bool) -> str:
-    screen: _Screen = _capture()
-    _free(screen.pixels.ptr)
-    area: Region = parse_region(region, screen.width, screen.height)
-    path: str = _temp(".xml")
-    if not _shell("uiautomator dump " + path + " >/dev/null 2>&1") or not _shell("test -s " + path):
-        raise OSError("uiautomator dump failed (animating screen, or another UiAutomation client is connected); use screenshot")
-    xml: str = _text(_load(path))
-    header: str = "screen=" + str(screen.width) + "x" + str(screen.height) + " region=" + str(area.x) + "," + str(area.y) + "," + str(area.w) + "," + str(area.h) + "\n"
+    size: list[int] = _screen_size()
+    area: Region = parse_region(region, size[0], size[1])
+    path: str = temp_path(".xml")
+    if not shell("uiautomator dump " + path + " </dev/null >/dev/null 2>&1") or not shell("test -s " + path):
+        shell("rm -f " + path)
+        raise OSError("uiautomator dump failed (animating screen, or another UiAutomation client is connected); use screenshot or find_image")
+    xml: str = _file_text(path)
+    header: str = "screen=" + str(size[0]) + "x" + str(size[1]) + " region=" + str(area.x) + "," + str(area.y) + "," + str(area.w) + "," + str(area.h) + "\n"
     return header + format_nodes(parse_nodes(xml), area, mode, contains, everything)
+
+
+def wait_screen(mode: str, region: str, stable_ms: int, timeout_ms: int) -> str:
+    if (mode != "change" and mode != "stable") or stable_ms < 0 or timeout_ms < 0 or timeout_ms > 120000:
+        raise ValueError("mode is change or stable; timeout_ms 0..120000")
+    watch: RegionWatch = RegionWatch(region)
+    result: Wait = watch.wait_change(timeout_ms) if mode == "change" else watch.wait_stable(stable_ms, timeout_ms)
+    watch.close()
+    state: str = "timeout"
+    if result.ok:
+        state = "changed" if mode == "change" else "stable"
+    return state + " after " + str(result.elapsed_ms) + " ms (" + str(result.frames) + " frames)"
 
 
 def _base64(data: bytearray) -> str:
@@ -250,6 +111,25 @@ def _base64(data: bytearray) -> str:
         parts.append(table[word & 63] if i + 2 < n else "=")
         i += 3
     return "".join(parts)
+
+
+def _unbase64(text: str) -> bytearray:
+    table: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    out: bytearray = bytearray(0)
+    word: int = 0
+    bits: int = 0
+    for ch in text:
+        if ch == "=":
+            break
+        value: int = table.find(ch)
+        if value < 0:
+            raise ValueError("template_base64 is not base64")
+        word = ((word << 6) | value) & 16777215
+        bits += 6
+        if bits >= 8:
+            bits -= 8
+            out.append(u8((word >> bits) & 255))
+    return out
 
 
 def _json(value: str) -> str:
@@ -274,25 +154,72 @@ def _text_block(text: str) -> str:
     return "{\"type\":\"text\",\"text\":" + _json(text) + "}"
 
 
-def _tool(name: str, description: str, properties: str) -> str:
-    return "{\"name\":" + _json(name) + ",\"description\":" + _json(description) + ",\"inputSchema\":{\"type\":\"object\",\"properties\":{" + properties + "}}}"
-
-
-def _property_schema(name: str, kind: str, note: str) -> str:
-    return _json(name) + ":{\"type\":" + _json(kind) + ",\"description\":" + _json(note) + "}"
+def _tool(name: str, description: str, fields: str) -> str:
+    """`fields` is "name:type,..." with types s(tring), i(nteger), b(oolean)."""
+    props: list[str] = []
+    if fields != "":
+        for item in fields.split(","):
+            pair: list[str] = item.split(":")
+            kind: str = "string"
+            if pair[1] == "i":
+                kind = "integer"
+            elif pair[1] == "b":
+                kind = "boolean"
+            props.append(_json(pair[0]) + ":{\"type\":" + _json(kind) + "}")
+    return "{\"name\":" + _json(name) + ",\"description\":" + _json(description) + ",\"inputSchema\":{\"type\":\"object\",\"properties\":{" + ",".join(props) + "}}}"
 
 
 def _tools() -> str:
-    region: str = _property_schema("region", "string", "x,y,w,h in pixels or percent, e.g. 0,0,100%,50%. Empty means the whole screen.")
-    scale: str = _property_schema("scale", "integer", "Shrink by 1..8 before sending.")
-    mode: str = _property_schema("mode", "string", "intersects (default), center or inside.")
-    contains: str = _property_schema("contains", "string", "Keep nodes whose text, desc or id contains this.")
-    every: str = _property_schema("all", "boolean", "Include unlabelled nodes.")
-    return ("{\"tools\":["
-            + _tool("device_info", "Model, Android version, ABI and screen size of the phone.", "") + ","
-            + _tool("screenshot", "PNG of the screen or of one region, cropped on the phone.", region + "," + scale) + ","
-            + _tool("ui_dump", "UI nodes of the screen or of one region, one per line with tap coordinates.", region + "," + mode + "," + contains + "," + every)
-            + "]}")
+    r: str = " region is x,y,w,h in pixels or percent (0,0,100%,50%); empty means the whole screen."
+    tools: list[str] = []
+    tools.append(_tool("device_info", "Model, Android version, ABI and screen size.", ""))
+    tools.append(_tool("screenshot", "PNG of the screen or a region, cropped on the phone. scale 1..8 shrinks it." + r, "region:s,scale:i"))
+    tools.append(_tool("ui_dump", "UI nodes of a region with tap coordinates. mode: intersects, center or inside." + r, "region:s,mode:s,contains:s,all:b"))
+    tools.append(_tool("save_template", "Crop a region of the current screen and keep it on the phone under a name, for find_image." + r, "name:s,region:s"))
+    tools.append(_tool("find_image", "Find a saved template (name) or a PNG (template_base64) on the screen. tolerance 0..255. timeout_ms > 0 waits for it." + r, "name:s,template_base64:s,region:s,tolerance:i,max_results:i,timeout_ms:i"))
+    tools.append(_tool("wait_screen", "Wait until a region changes (mode change) or stays still for stable_ms (mode stable)." + r, "mode:s,region:s,stable_ms:i,timeout_ms:i"))
+    tools.append(_tool("tap", "Tap a point.", "x:i,y:i"))
+    tools.append(_tool("swipe", "Swipe between two points.", "x1:i,y1:i,x2:i,y2:i,duration_ms:i"))
+    tools.append(_tool("long_press", "Press and hold a point.", "x:i,y:i,duration_ms:i"))
+    tools.append(_tool("key", "Send a key: HOME, BACK, ENTER, or a numeric key code.", "key:s,long_press:b"))
+    tools.append(_tool("type_text", "Type ASCII text into the focused field.", "text:s"))
+    return "{\"tools\":[" + ",".join(tools) + "]}"
+
+
+def _need(args: JsonObject, name: str) -> int:
+    if not args.has(name):
+        raise ValueError("missing argument: " + name)
+    return args.integer(name, 0)
+
+
+def _run_tool(name: str, args: JsonObject) -> str:
+    if name == "device_info":
+        return device_info()
+    if name == "ui_dump":
+        return ui_dump(args.text("region", ""), args.text("mode", "intersects"), args.text("contains", ""), args.boolean("all", False))
+    if name == "save_template":
+        return save_template(args.text("name", ""), args.text("region", ""))
+    if name == "find_image":
+        region: str = args.text("region", "")
+        tolerance: int = args.integer("tolerance", 8)
+        limit: int = args.integer("max_results", 1)
+        timeout: int = args.integer("timeout_ms", 0)
+        if args.has("template_base64"):
+            return find_image(read_png(_unbase64(args.text("template_base64", ""))), region, tolerance, limit, timeout)
+        return find_image(load_template(args.text("name", "")), region, tolerance, limit, timeout)
+    if name == "wait_screen":
+        return wait_screen(args.text("mode", "stable"), args.text("region", ""), args.integer("stable_ms", 500), args.integer("timeout_ms", 5000))
+    if name == "tap":
+        return tap(_need(args, "x"), _need(args, "y"))
+    if name == "swipe":
+        return swipe(_need(args, "x1"), _need(args, "y1"), _need(args, "x2"), _need(args, "y2"), args.integer("duration_ms", 300))
+    if name == "long_press":
+        return long_press(_need(args, "x"), _need(args, "y"), args.integer("duration_ms", 800))
+    if name == "key":
+        return key_event(args.text("key", ""), args.boolean("long_press", False))
+    if name == "type_text":
+        return type_text(args.text("text", ""))
+    raise ValueError("unknown tool: " + name)
 
 
 def _call(name: str, args: JsonObject) -> str:
@@ -302,55 +229,55 @@ def _call(name: str, args: JsonObject) -> str:
         shot: Shot = take_shot(args.text("region", ""), scale)
         note: str = "region=" + str(shot.area.x) + "," + str(shot.area.y) + "," + str(shot.area.w) + "," + str(shot.area.h) + " screen=" + str(shot.width) + "x" + str(shot.height) + " scale=" + str(scale)
         return "[{\"type\":\"image\",\"mimeType\":\"image/png\",\"data\":\"" + _base64(shot.png) + "\"}," + _text_block(note) + "]"
-    if name == "device_info":
-        return "[" + _text_block(device_info()) + "]"
-    if name == "ui_dump":
-        return "[" + _text_block(ui_dump(args.text("region", ""), args.text("mode", "intersects"), args.text("contains", ""), args.boolean("all", False))) + "]"
-    raise ValueError("unknown tool: " + name)
+    return "[" + _text_block(_run_tool(name, args)) + "]"
 
 
-def _reply(ident: str, key: str, body: str) -> None:
-    _say("{\"jsonrpc\":\"2.0\",\"id\":" + ident + ",\"" + key + "\":" + body + "}")
+def _reply(ident: str, key: str, body: str) -> str:
+    return "{\"jsonrpc\":\"2.0\",\"id\":" + ident + ",\"" + key + "\":" + body + "}"
 
 
-def _handle(line: str) -> None:
+def handle(line: str) -> str:
+    """One JSON-RPC line in, the reply out ("" for a notification)."""
     request: JsonObject = parse_object(line)
     if request.error_code != 0:
-        _reply("null", "error", "{\"code\":-32700,\"message\":\"parse error\"}")
-        return
+        return _reply("null", "error", "{\"code\":-32700,\"message\":\"parse error\"}")
     if not request.has("id") or not request.has("method"):
-        return
+        return ""
     ident: str = request.raw("id", "null")
     method: str = request.text("method", "")
     params: JsonObject = parse_object(request.raw("params", "{}"))
     if method == "initialize":
         protocol: str = params.text("protocolVersion", "2025-06-18")
-        _reply(ident, "result", "{\"protocolVersion\":" + _json(protocol) + ",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"tigr-agent\",\"version\":" + _json(VERSION) + "}}")
-    elif method == "ping":
-        _reply(ident, "result", "{}")
-    elif method == "tools/list":
-        _reply(ident, "result", _tools())
-    elif method == "tools/call":
+        return _reply(ident, "result", "{\"protocolVersion\":" + _json(protocol) + ",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"tigr-agent\",\"version\":" + _json(VERSION) + "}}")
+    if method == "ping":
+        return _reply(ident, "result", "{}")
+    if method == "tools/list":
+        return _reply(ident, "result", _tools())
+    if method == "tools/call":
         try:
             args: JsonObject = parse_object(params.raw("arguments", "{}"))
-            _reply(ident, "result", "{\"content\":" + _call(params.text("name", ""), args) + "}")
+            return _reply(ident, "result", "{\"content\":" + _call(params.text("name", ""), args) + "}")
         except (ValueError, OSError) as error:
-            _reply(ident, "result", "{\"content\":[" + _text_block(str(error)) + "],\"isError\":true}")
-    else:
-        _reply(ident, "error", "{\"code\":-32601,\"message\":\"method not found\"}")
+            return _reply(ident, "result", "{\"content\":[" + _text_block(str(error)) + "],\"isError\":true}")
+    return _reply(ident, "error", "{\"code\":-32601,\"message\":\"method not found\"}")
+
 
 def serve() -> None:
-    chunk: int = _calloc(1, 65536)
+    chunk: int = alloc(65536)
     line: bytearray = bytearray(0)
     while True:
-        n: int = _read(0, chunk, 65536)
+        n: int = int(c_read(i32(0), usize(chunk), usize(65536)))
         if n <= 0:
             return
+        data: Buffer = Buffer(chunk, n)
+        octets: bytearray = data.copy()
         for i in range(n):
-            octet: int = mem.read_u8(chunk + i)
+            octet: int = int(octets[i])
             if octet == 10:
                 if len(line) > 0:
-                    _handle(_utf8(line))
+                    answer: str = handle(_utf8(line))
+                    if answer != "":
+                        write_text(1, answer)
                 line = bytearray(0)
             elif octet != 13:
                 if len(line) >= 1048576:
@@ -365,37 +292,42 @@ def _option(name: str, fallback: str) -> str:
     return fallback
 
 
+def _token(path: str) -> str:
+    """Read the token file, creating it from /dev/urandom on first use."""
+    if not shell("test -s " + quote(path)):
+        shell("umask 077; head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \\n' > " + quote(path))
+    copy: str = temp_path(".token")
+    shell("umask 077; cp " + quote(path) + " " + copy)
+    return _file_text(copy).strip()
+
+
 def main() -> int:
     command: str = sys.argv[1] if len(sys.argv) > 1 else ""
     try:
         if command == "--stdio":
             serve()
+        elif command == "http":
+            serve_http(_option("--bind", "127.0.0.1"), int(_option("--port", "8790")), _token(_option("--token-file", "/data/local/tmp/tigr-token")), handle)
+        elif command == "call":
+            args: JsonObject = parse_object(sys.argv[3] if len(sys.argv) > 3 else "{}")
+            if args.error_code != 0:
+                raise ValueError("arguments must be a JSON object")
+            write_text(1, _run_tool(sys.argv[2] if len(sys.argv) > 2 else "", args))
         elif command == "--version":
-            _say(VERSION)
+            write_text(1, VERSION)
         elif command == "info":
-            _say(device_info())
+            write_text(1, device_info())
         elif command == "shot":
             shot: Shot = take_shot(_option("--region", ""), int(_option("--scale", "1")))
-            out: str = _option("--out", "/data/local/tmp/tigr-shot.png")
-            _system("rm -f " + _word(out))
-            name: int = _strdup(out)
-            fd: int = int(_creat(name, 420))
-            _free(name)
-            if fd < 0:
-                raise OSError("cannot write " + out)
-            ptr: int = _calloc(1, len(shot.png))
-            _memcpy_in(ptr, shot.png, len(shot.png))
-            _emit(fd, ptr, len(shot.png))
-            _close(fd)
-            _free(ptr)
-            _say(str(shot.area.x) + "," + str(shot.area.y) + "," + str(shot.area.w) + "," + str(shot.area.h) + " " + str(len(shot.png)) + " bytes")
+            write_file(_option("--out", "/data/local/tmp/tigr-shot.png"), shot.png)
+            write_text(1, str(shot.area.x) + "," + str(shot.area.y) + "," + str(shot.area.w) + "," + str(shot.area.h) + " " + str(len(shot.png)) + " bytes")
         elif command == "dump":
-            _say(ui_dump(_option("--region", ""), _option("--mode", "intersects"), _option("--contains", ""), "--all" in sys.argv))
+            write_text(1, ui_dump(_option("--region", ""), _option("--mode", "intersects"), _option("--contains", ""), "--all" in sys.argv))
         else:
-            _say("usage: tigr-agent --stdio | --version | info | shot | dump", 2)
+            write_text(2, "usage: tigr-agent --stdio | http | call | --version | info | shot | dump")
             return 2
     except (ValueError, OSError) as error:
-        _say("tigr-agent: " + str(error), 2)
+        write_text(2, "tigr-agent: " + str(error))
         return 1
     return 0
 

@@ -1,0 +1,147 @@
+"""The only libc declarations shared by the agent (android-arm64 and armv7).
+
+Rules for DaoMai 0.2.37 on Android:
+- use i32 / usize in signatures: on armv7 an `int` is 64-bit and garbles the registers;
+- a `str` argument corrupts the arguments after it, so it is only ever the sole parameter;
+- arm64 heap pointers are tagged and do not fit `int`: keep them as usize, and take large
+  buffers from mmap, whose addresses do fit.
+"""
+
+import mem
+from android_mcp.httpreq import encode_utf8
+
+@extern("C", dll="libc.so", name="system")
+def c_system(command: str) -> i32: pass
+@extern("C", dll="libc.so", name="strdup")
+def c_strdup(text: str) -> usize: pass
+@extern("C", dll="libc.so", name="strlen")
+def c_strlen(text: str) -> usize: pass
+@extern("C", dll="libc.so", name="free")
+def c_free(data: usize) -> None: pass
+@extern("C", dll="libc.so", name="open")
+def c_open(path: usize, flags: i32) -> i32: pass
+@extern("C", dll="libc.so", name="creat")
+def c_creat(path: usize, mode: i32) -> i32: pass
+@extern("C", dll="libc.so", name="close")
+def c_close(fd: i32) -> i32: pass
+@extern("C", dll="libc.so", name="read")
+def c_read(fd: i32, data: usize, count: usize) -> i32: pass
+@extern("C", dll="libc.so", name="write")
+def c_write(fd: i32, data: usize, count: usize) -> i32: pass
+@extern("C", dll="libc.so", name="getpid")
+def c_getpid() -> i32: pass
+@extern("C", dll="libc.so", name="mmap")
+def c_mmap(addr: usize, size: usize, prot: i32, flags: i32, fd: i32, offset: usize) -> usize: pass
+@extern("C", dll="libc.so", name="munmap")
+def c_munmap(addr: usize, size: usize) -> i32: pass
+@extern("C", dll="libc.so", name="memcpy")
+def c_load(dst: bytearray, src: usize, count: usize) -> usize: pass
+@extern("C", dll="libc.so", name="memmove")
+def c_store(dst: usize, src: bytearray, count: usize) -> usize: pass
+@extern("C", dll="libc.so", name="memcmp")
+def c_memcmp(a: usize, b: usize, count: usize) -> i32: pass
+@extern("C", dll="libc.so", name="clock_gettime")
+def c_clock_gettime(clock: i32, out: usize) -> i32: pass
+
+_CAPACITY: int = 50331648
+
+
+def alloc(size: int) -> int:
+    """Zeroed memory whose address fits `int`."""
+    address: int = int(c_mmap(usize(0), usize(size), i32(3), i32(34), i32(-1), usize(0)))
+    if address <= 0:
+        raise OSError("out of memory")
+    return address
+
+
+def release(address: int, size: int) -> None:
+    c_munmap(usize(address), usize(size))
+
+
+def shell(command: str) -> bool:
+    return int(c_system(command)) == 0
+
+
+def quote(value: str) -> str:
+    """One word for the shell."""
+    return "'" + value.replace("'", "'\\''") + "'"
+
+
+def temp_path(suffix: str) -> str:
+    return "/data/local/tmp/tigr-" + str(int(c_getpid())) + suffix
+
+
+def now_ms() -> int:
+    spec: int = alloc(16)
+    c_clock_gettime(i32(1), usize(spec))
+    # timespec is {u32, u32} on armv7 and {u64, u64} on arm64: one of +4 / +8 is zero.
+    millis: int = mem.read_u32(spec) * 1000 + (mem.read_u32(spec + 4) + mem.read_u32(spec + 8)) // 1000000
+    release(spec, 16)
+    return millis
+
+
+class Buffer:
+    address: int
+    size: int
+
+    def __init__(self, address: int, size: int) -> None:
+        self.address = address
+        self.size = size
+
+    def free(self) -> None:
+        release(self.address, _CAPACITY)
+
+    def copy(self) -> bytearray:
+        data: bytearray = bytearray(self.size)
+        if self.size > 0:
+            c_load(data, usize(self.address), usize(self.size))
+        return data
+
+
+def load_file(path: str, remove: bool = False) -> Buffer:
+    """Read a whole file into mapped memory; with `remove`, unlink it at once."""
+    name: usize = c_strdup(path)
+    fd: i32 = c_open(name, i32(0))
+    c_free(name)
+    if remove:
+        shell("rm -f " + quote(path))
+    if int(fd) < 0:
+        raise OSError("cannot open " + path)
+    address: int = alloc(_CAPACITY)
+    size: int = 0
+    while size < _CAPACITY:
+        got: int = int(c_read(fd, usize(address + size), usize(_CAPACITY - size)))
+        if got <= 0:
+            break
+        size += got
+    c_close(fd)
+    return Buffer(address, size)
+
+
+def write_all(fd: int, data: bytearray) -> None:
+    count: int = len(data)
+    address: int = alloc(count + 1)
+    c_store(usize(address), data, usize(count))
+    sent: int = 0
+    while sent < count:
+        done: int = int(c_write(i32(fd), usize(address + sent), usize(count - sent)))
+        if done <= 0:
+            release(address, count + 1)
+            raise OSError("write failed")
+        sent += done
+    release(address, count + 1)
+
+
+def write_text(fd: int, text: str) -> None:
+    write_all(fd, encode_utf8(text + "\n"))
+
+
+def write_file(path: str, data: bytearray) -> None:
+    shell("rm -f " + quote(path))
+    name: usize = c_strdup(path)
+    fd: i32 = c_creat(name, i32(420))
+    c_free(name)
+    if int(fd) < 0:
+        raise OSError("cannot write " + path)
+    write_all(int(fd), data)
+    c_close(fd)

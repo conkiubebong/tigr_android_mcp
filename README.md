@@ -34,6 +34,13 @@ It works the same over wireless debugging (`adb connect`).
 | `device_info` | | model, Android, SDK, ABI, screen size |
 | `screenshot` | `region`, `scale` (1..8) | PNG image |
 | `ui_dump` | `region`, `mode`, `contains`, `all` | one line per node with tap point |
+| `save_template` | `name`, `region` | keeps a crop on the phone |
+| `find_image` | `name` or `template_base64`, `region`, `tolerance`, `max_results`, `timeout_ms` | tap point, bounds, score |
+| `wait_screen` | `mode` (`change`, `stable`), `region`, `stable_ms`, `timeout_ms` | state and time taken |
+| `tap`, `long_press` | `x`, `y`, `duration_ms` | |
+| `swipe` | `x1`, `y1`, `x2`, `y2`, `duration_ms` | |
+| `key` | `key`, `long_press` | |
+| `type_text` | `text` (ASCII) | |
 
 ## Use from the command line
 
@@ -44,6 +51,25 @@ tigrmcp shot -s <serial> -o small.png --region 100,200,600,900 --scale 2
 tigrmcp dump -s <serial> --region 0,70%,100%,30% --mode center
 tigrmcp dump -s <serial> --contains search
 ```
+
+Any other tool runs with `call`:
+
+```powershell
+tigrmcp call -s <serial> save_template '{\"name\":\"ok\",\"region\":\"100,200,300,90\"}'
+tigrmcp call -s <serial> find_image '{\"name\":\"ok\",\"timeout_ms\":5000}'
+```
+
+## MCP over HTTP (Wi-Fi)
+
+```powershell
+tigrmcp start -s <serial>          # 127.0.0.1 on the phone, forwarded to the PC (port 8790)
+tigrmcp start -s <serial> --wifi   # listens on the phone's Wi-Fi address
+tigrmcp stop -s <serial>
+```
+
+`start` prints the token; every request needs `Authorization: Bearer <token>`. The token stays in
+`/data/local/tmp/tigr-token` until you delete it. HTTP is not encrypted: use `--wifi` only on a
+network you trust.
 
 `region` is `x,y,w,h`; each value is pixels or a percentage of the screen. A region that runs past
 the edge is clipped. `mode` chooses which nodes belong to a region: `intersects` (default),
@@ -59,12 +85,17 @@ See [the documentation](android_mcp/docs/README.md).
 
 ## Limits
 
-- Tried on one phone: Samsung SM-G990E, Android 16, arm64. The armv7 agent builds and has not
-  been run.
+- Tried on one phone: Samsung SM-G990E, Android 16, arm64.
 - The launcher is Windows x64 only.
 - `ui_dump` fails where `uiautomator dump` fails (animating screens, or another UiAutomation
   client such as uiautomator2 or Appium). Use `screenshot` there.
-- No tap, swipe, typing, image search or video stream yet.
+- `type_text` sends ASCII only; Vietnamese and other non-ASCII text is refused.
+- `input` reports success even for an unknown key name, so check the screen after acting.
+- `find_image` does not scale or rotate the template. A difference concentrated in one small
+  spot can be missed.
+- No video stream: `wait_screen` polls `screencap`.
+- The armv7 agent was run on an arm64 phone only; `--wifi` and a real MCP client over HTTP are
+  untested.
 - Anyone who can run `adb` against the phone can run the agent; it has the shell user's rights.
 
 Licence: MIT or Apache-2.0.

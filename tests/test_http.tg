@@ -1,0 +1,121 @@
+from android_mcp.httpreq import HttpRequest, MAX_BODY, token_ok, same_secret, origin_allowed, parse_ipv4, find_head_end, parse_head, check_request, body_line, encode_utf8, decode_utf8, response_head
+
+_TOKEN: str = "0123456789abcdef0123"
+_AUTH: str = "Authorization: Bearer 0123456789abcdef0123\r\n"
+
+
+def check(value: bool, name: str) -> None:
+    if not value:
+        raise ValueError("failed: " + name)
+
+
+def status(head: str) -> int:
+    data: bytearray = encode_utf8(head)
+    end: int = find_head_end(data)
+    if end < 0:
+        return -1
+    return check_request(parse_head(data, end), _TOKEN)
+
+
+def post(headers: str) -> int:
+    return status("POST /mcp HTTP/1.1\r\n" + headers + "\r\n")
+
+
+def _repeat(ch: str, count: int) -> str:
+    parts: list[str] = []
+    for i in range(count):
+        parts.append(ch)
+    return "".join(parts)
+
+
+def test_accepts() -> None:
+    data: bytearray = encode_utf8("POST /mcp HTTP/1.1\r\nHost: x\r\n" + _AUTH + "content-length:  2 \r\nExpect: 100-continue\r\n\r\n{}")
+    end: int = find_head_end(data)
+    check(end == len(data) - 2, "head end")
+    request: HttpRequest = parse_head(data, end)
+    check(check_request(request, _TOKEN) == 0 and request.length == 2 and request.expects_continue, "valid post")
+    check(post("authorization: bearer " + _TOKEN + "\r\nContent-Length: 2\r\n") == 0, "header case")
+    check(post(_AUTH + "Origin: http://localhost:6274\r\nContent-Length: 2\r\n") == 0, "local origin")
+
+
+def test_access() -> None:
+    length: str = "Content-Length: 2\r\n"
+    check(post(length) == 401, "no token")
+    check(post("Authorization: Bearer 0123456789abcdef0124\r\n" + length) == 401, "wrong token")
+    check(post("Authorization: Bearer 0123456789abcdef012\r\n" + length) == 401, "prefix token")
+    check(post("Authorization: Bearer " + _TOKEN + "4\r\n" + length) == 401, "longer token")
+    check(post("Authorization: Basic " + _TOKEN + "\r\n" + length) == 401, "basic")
+    check(post(_AUTH + _AUTH + length) == 400, "two tokens")
+    for origin in ["http://evil.example", "null", "", "http://127.0.0.1.evil.example", "http://localhost@evil.example", "http://localhost:80@evil", "http://localhost:", "file://localhost"]:
+        check(post(_AUTH + "Origin: " + origin + "\r\n" + length) == 403, "origin " + origin)
+    check(origin_allowed("https://[::1]:8") and origin_allowed("http://127.0.0.1"), "loopback origins")
+    check(not token_ok("") and not token_ok("short") and not token_ok("has a space 0123456789") and token_ok(_TOKEN), "token rules")
+    check(not same_secret(_TOKEN, "") and same_secret(_TOKEN, _TOKEN), "compare")
+    check(check_request(parse_head(encode_utf8("POST /mcp HTTP/1.1\r\nAuthorization: Bearer \r\n\r\n"), 46), "") == 401, "empty server token")
+
+
+def test_routes() -> None:
+    check(status("GET /mcp HTTP/1.1\r\n" + _AUTH + "\r\n") == 405, "get")
+    check(status("POST / HTTP/1.1\r\n" + _AUTH + "\r\n") == 404, "path")
+    check(status("POST /mcp?a=1 HTTP/1.1\r\n" + _AUTH + "\r\n") == 404, "query")
+    check(status("GET / HTTP/1.1\r\n\r\n") == 401, "auth before path")
+
+
+def test_malformed() -> None:
+    check(post(_AUTH) == 411, "no length")
+    check(post(_AUTH + "Content-Length: 0\r\n") == 400, "empty body")
+    for bad in ["-1", "+2", "2x", "0x10", "", "1 2", "2,2"]:
+        check(post(_AUTH + "Content-Length: " + bad + "\r\n") == 400, "length " + bad)
+    check(post(_AUTH + "Content-Length: 2\r\nContent-Length: 2\r\n") == 400, "two lengths")
+    check(post(_AUTH + "Content-Length: " + str(MAX_BODY + 1) + "\r\n") == 413, "too big")
+    check(post(_AUTH + "Content-Length: 99999999999999999999\r\n") == 413, "overflow")
+    check(post(_AUTH + "Transfer-Encoding: chunked\r\n") == 501, "chunked")
+    for line in ["", "POST /mcp", "POST  /mcp HTTP/1.1", "POST /mcp HTTP/1.1 x", " POST /mcp HTTP/1.1", "PO(ST /mcp HTTP/1.1"]:
+        check(status(line + "\r\n\r\n") == 400, "request line " + line)
+    check(status("POST /mcp HTTP/2.0\r\n\r\n") == 505, "version")
+    for header in ["NoColon", ": empty", "Name : x", " folded: x", "A: b\nC: d", "A: b\rc", "A: \x01"]:
+        check(post(header + "\r\n") == 400, "header " + header)
+    many: list[str] = []
+    for i in range(65):
+        many.append("X: y\r\n")
+    check(post("".join(many)) == 431, "header count")
+    check(post("X: " + _repeat("y", 9000) + "\r\n") == 431, "header size")
+    check(status("POST /mcp HTTP/1.1\n\n") == -1, "bare LF never ends the head")
+
+
+def test_text() -> None:
+    text: str = "a\u00e9\u20ac\U0001F600"
+    check(len(encode_utf8(text)) == 10 and decode_utf8(encode_utf8(text)) == text, "utf8 round trip")
+    check(body_line(encode_utf8("{\r\n\"a\":1\n}")) == "{  \"a\":1 }", "one line")
+    for raw in [[128], [192, 128], [224, 128, 128], [237, 160, 128], [244, 144, 128, 128], [226, 130], [195, 40], [255]]:
+        data: bytearray = bytearray(0)
+        for octet in raw:
+            data.append(u8(octet))
+        refused: bool = False
+        try:
+            decode_utf8(data)
+        except ValueError:
+            refused = True
+        check(refused, "bad utf8 " + str(raw[0]))
+    check(parse_ipv4("")[0] == 127 and parse_ipv4("10.0.0.2")[3] == 2, "ipv4")
+    for bad in ["1.2.3", "1.2.3.256", "a.b.c.d", "::1", "1..2.3"]:
+        refused2: bool = False
+        try:
+            parse_ipv4(bad)
+        except ValueError:
+            refused2 = True
+        check(refused2, "ipv4 " + bad)
+    check("WWW-Authenticate: Bearer\r\n" in response_head(401, 0), "401 head")
+    check(response_head(202, 0).startswith("HTTP/1.1 202 Accepted\r\n"), "202 head")
+
+
+def main() -> None:
+    test_accepts()
+    test_access()
+    test_routes()
+    test_malformed()
+    test_text()
+    print("http tests passed")
+
+
+main()

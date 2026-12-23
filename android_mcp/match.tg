@@ -1,0 +1,246 @@
+"""Find a small RGB template in a screen buffer. Coarse-to-fine search.
+
+The difference of two images is the sum of absolute channel differences (SAD). The
+screen is first reduced to sums of R+G+B over f*f blocks (f = 4, 2 or 1). For every
+position, the difference of block sums is a lower bound of its SAD (triangle
+inequality), so positions above the threshold are rejected early. Survivors are verified at full resolution, best bound first.
+"""
+
+from android_mcp.region import Region
+
+# Byte differences the full-resolution stage may spend before giving up.
+_BUDGET: int = 600000000
+
+
+class Match:
+    """`x`,`y` top-left and `cx`,`cy` center in screen pixels.
+
+    `sad` is the raw difference, `diff` the mean difference per channel in hundredths,
+    `score` the similarity 0..1000 (1000 = identical).
+    """
+    x: int
+    y: int
+    cx: int
+    cy: int
+    sad: int
+    diff: int
+    score: int
+
+    def __init__(self, x: int, y: int, width: int, height: int, sad: int) -> None:
+        self.x = x
+        self.y = y
+        self.cx = x + width // 2
+        self.cy = y + height // 2
+        self.sad = sad
+        count: int = width * height * 3
+        self.diff = sad * 100 // count
+        self.score = 1000 - (sad * 1000 + count * 255 - 1) // (count * 255)
+
+
+def _blocks(pixels: bytearray, stride: int, channels: int, left: int, top: int,
+            columns: int, rows: int, f: int) -> list[int]:
+    """R+G+B summed over f*f blocks, starting at (left, top)."""
+    out: list[int] = []
+    out.resize(columns * rows)
+    for gy in range(rows):
+        base: int = gy * columns
+        for dy in range(f):
+            at: int = (top + gy * f + dy) * stride + left * channels
+            for gx in range(columns):
+                total: int = 0
+                for dx in range(f):
+                    total += int(pixels[at]) + int(pixels[at + 1]) + int(pixels[at + 2])
+                    at += channels
+                out[base + gx] += total
+    return out
+
+
+def _sift_down(heap: list[int], start: int, size: int) -> None:
+    at: int = start
+    value: int = heap[at]
+    while True:
+        child: int = at * 2 + 1
+        if child >= size:
+            break
+        if child + 1 < size and heap[child + 1] < heap[child]:
+            child += 1
+        if heap[child] >= value:
+            break
+        heap[at] = heap[child]
+        at = child
+    heap[at] = value
+
+
+def _sift_up(heap: list[int], start: int) -> None:
+    at: int = start
+    value: int = heap[at]
+    while at > 0:
+        parent: int = (at - 1) // 2
+        if heap[parent] <= value:
+            break
+        heap[at] = heap[parent]
+        at = parent
+    heap[at] = value
+
+
+def _scan_phase(found: list[int], grid: list[int], columns: int, template: bytearray, tw: int, th: int,
+                f: int, px: int, py: int, span_x: int, span_y: int, limit: int,
+                per: int, thorough: bool, common: list[int]) -> None:
+    """Test every position whose offset is (-px, -py) modulo f against the block grid."""
+    nx: int = (tw - px) // f
+    ny: int = (th - py) // f
+    cells: list[int] = _blocks(template, tw * 3, 3, px, py, nx, ny, f)
+    # Blocks whose brightness is rarest on the screen first, so that wrong positions
+    # are rejected early.
+    order: list[int] = []
+    for k in range(len(cells)):
+        order.append((common[cells[k] // (12 * f * f)] << 24) | k)
+    order.sort()
+    offsets: list[int] = []
+    values: list[int] = []
+    for key in order:
+        k: int = key & 16777215
+        offsets.append((k // nx) * columns + k % nx)
+        values.append(cells[k])
+    count: int = len(values)
+    # The difference allowed after k blocks is that of k + slack blocks at the tolerance.
+    slack: int = count if thorough else 4 + count // 128
+    start: int = per * (slack + 1)
+    lead: int = offsets[0]
+    lead_value: int = values[0]
+    first_x: int = 1 if px > 0 else 0
+    first_y: int = 1 if py > 0 else 0
+    last_x: int = (span_x + px) // f
+    last_y: int = (span_y + py) // f
+    width: int = span_x + 1
+    for gy in range(first_y, last_y + 1):
+        for gx in range(first_x, last_x + 1):
+            base: int = gy * columns + gx
+            bound: int = abs(grid[base + lead] - lead_value)
+            if bound > start:
+                continue
+            allowed: int = start
+            k: int = 1
+            while k < count:
+                bound += abs(grid[base + offsets[k]] - values[k])
+                allowed += per
+                if bound > allowed or bound > limit:
+                    break
+                k += 1
+            if k == count and bound <= limit:
+                found.append((bound << 32) | ((gy * f - py) * width + gx * f - px))
+
+def _difference(screen: bytearray, stride: int, channels: int, x: int, y: int,
+                template: bytearray, tw: int, th: int, limit: int) -> int:
+    """SAD at (x, y); any value above `limit` means rejected."""
+    total: int = 0
+    t: int = 0
+    for row in range(th):
+        at: int = (y + row) * stride + x * channels
+        for column in range(tw):
+            total += abs(int(screen[at]) - int(template[t])) + abs(int(screen[at + 1]) - int(template[t + 1])) + abs(int(screen[at + 2]) - int(template[t + 2]))
+            at += channels
+            t += 3
+        if total > limit:
+            break
+    return total
+
+
+def _contrast(template: bytearray) -> int:
+    low: int = 765
+    high: int = 0
+    for i in range(0, len(template), 3):
+        value: int = int(template[i]) + int(template[i + 1]) + int(template[i + 2])
+        low = min(low, value)
+        high = max(high, value)
+    return high - low
+
+
+def find_matches(screen: bytearray, width: int, height: int, channels: int,
+                 template: bytearray, tw: int, th: int, region: Region,
+                 tolerance: int = 8, max_results: int = 1, thorough: bool = False) -> list[Match]:
+    """Matches lying entirely inside `region`, best first.
+
+    `screen` is tightly packed RGB (channels=3) or RGBA (channels=4, alpha ignored).
+    `template` is tightly packed RGB. `tolerance` is the largest accepted mean
+    absolute difference per channel (0 = exact). By default a position is dropped
+    when its rarest blocks already differ far more than the tolerance, so a
+    match whose difference is concentrated in one spot can be missed; 	horough=True
+    loses nothing and can be over 20 times slower. Matches whose offset is within half
+    the template size of a better one in both directions are suppressed. Raises
+    ValueError for bad geometry, a template without detail, or a search so
+    ambiguous that it exceeds the work budget.
+    """
+    if channels != 3 and channels != 4:
+        raise ValueError("match: channels must be 3 or 4")
+    if width <= 0 or height <= 0 or width > 16384 or height > 16384 or len(screen) != width * height * channels:
+        raise ValueError("match: screen buffer does not match the size")
+    if tw <= 0 or th <= 0 or tw > 4096 or th > 4096 or tw * th > 1048576 or len(template) != tw * th * 3:
+        raise ValueError("match: template buffer does not match the size")
+    if tolerance < 0 or tolerance > 255 or max_results < 1:
+        raise ValueError("match: bad tolerance or result count")
+    if region.x < 0 or region.y < 0 or region.w <= 0 or region.h <= 0 or region.x > width - region.w or region.y > height - region.h:
+        raise ValueError("match: region is outside the screen")
+    if _contrast(template) <= 3 * tolerance:
+        raise ValueError("match: template has no detail at this tolerance")
+    results: list[Match] = []
+    if tw > region.w or th > region.h:
+        return results
+    small: int = min(tw, th)
+    f: int = 4 if small >= 15 else (2 if small >= 5 else 1)
+    limit: int = tolerance * tw * th * 3
+    stride: int = width * channels
+    columns: int = region.w // f
+    rows: int = region.h // f
+    grid: list[int] = _blocks(screen, stride, channels, region.x, region.y, columns, rows, f)
+    # How many screen blocks have about the same brightness, in 64 steps.
+    levels: list[int] = []
+    levels.resize(66)
+    for value in grid:
+        levels[value // (12 * f * f) + 1] += 1
+    common: list[int] = []
+    for n in range(64):
+        common.append(levels[n] + levels[n + 1] + levels[n + 2])
+    span_x: int = region.w - tw
+    span_y: int = region.h - th
+    found: list[int] = []
+    for py in range(f):
+        for px in range(f):
+            _scan_phase(found, grid, columns, template, tw, th, f, px, py, span_x, span_y, limit,
+                        tolerance * 3 * f * f, thorough, common)
+
+    # Best-first: a key is a lower bound until its position has been verified.
+    size: int = len(found)
+    i: int = size // 2 - 1
+    while i >= 0:
+        _sift_down(found, i, size)
+        i -= 1
+    verified: bytearray = bytearray((span_x + 1) * (span_y + 1))
+    spent: int = 0
+    while size > 0 and len(results) < max_results:
+        key: int = found[0]
+        place: int = key & 4294967295
+        x: int = region.x + place % (span_x + 1)
+        y: int = region.y + place // (span_x + 1)
+        hidden: bool = False
+        for hit in results:
+            if abs(hit.x - x) <= tw // 2 and abs(hit.y - y) <= th // 2:
+                hidden = True
+                break
+        if not hidden and int(verified[place]) == 0:
+            sad: int = _difference(screen, stride, channels, x, y, template, tw, th, limit)
+            spent += tw * th * 3
+            if spent > _BUDGET:
+                raise ValueError("match: too many look-alike positions; use a more distinctive template, a smaller region or a lower tolerance")
+            if sad <= limit:
+                verified[place] = u8(1)
+                found[0] = (sad << 32) | place
+                _sift_down(found, 0, size)
+                continue
+        elif not hidden:
+            results.append(Match(x, y, tw, th, key >> 32))
+        size -= 1
+        if size > 0:
+            found[0] = found[size]
+            _sift_down(found, 0, size)
+    return results

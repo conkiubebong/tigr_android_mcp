@@ -1,0 +1,108 @@
+"""Argument validation and shell command text for Android's `input` command.
+
+Pure functions: nothing here runs a command. User text reaches a command only through
+`quote_word` (typed text) or an [A-Z0-9_] check (key names).
+"""
+
+_MAX_COORDINATE: int = 100000
+_MAX_DURATION: int = 60000
+_MAX_TEXT: int = 4000
+_CHUNK: int = 200
+
+
+def quote_word(value: str) -> str:
+    """One single-quoted shell word."""
+    return "'" + value.replace("'", "'\\''") + "'"
+
+
+def _number(value: int, low: int, high: int, name: str) -> str:
+    if value < low or value > high:
+        raise ValueError(name + " must be " + str(low) + ".." + str(high) + ", got " + str(value))
+    return str(value)
+
+
+def _point(x: int, y: int, x_name: str, y_name: str) -> str:
+    return _number(x, 0, _MAX_COORDINATE, x_name) + " " + _number(y, 0, _MAX_COORDINATE, y_name)
+
+
+def tap_command(x: int, y: int) -> str:
+    return "input tap " + _point(x, y, "x", "y")
+
+
+def swipe_command(x1: int, y1: int, x2: int, y2: int, duration_ms: int) -> str:
+    start: str = _point(x1, y1, "x1", "y1")
+    end: str = _point(x2, y2, "x2", "y2")
+    return "input swipe " + start + " " + end + " " + _number(duration_ms, 1, _MAX_DURATION, "duration_ms")
+
+
+def long_press_command(x: int, y: int, duration_ms: int) -> str:
+    """A swipe that does not move."""
+    point: str = _point(x, y, "x", "y")
+    return "input swipe " + point + " " + point + " " + _number(duration_ms, 500, _MAX_DURATION, "duration_ms")
+
+
+def key_name(key: str) -> str:
+    """"home", "KEYCODE_HOME" -> "KEYCODE_HOME"; "3" -> "3" (a numeric key code)."""
+    if len(key) == 0 or len(key) > 48:
+        raise ValueError("key must be a key name such as HOME or BACK, or a key code")
+    digits: bool = True
+    parts: list[str] = []
+    for ch in key:
+        code: int = ord(ch)
+        if code >= 97 and code <= 122:
+            code -= 32
+        if code >= 48 and code <= 57:
+            parts.append(chr(code))
+        elif (code >= 65 and code <= 90) or code == 95:
+            digits = False
+            parts.append(chr(code))
+        else:
+            raise ValueError("key may only contain letters, digits and _")
+    name: str = "".join(parts)
+    if digits:
+        if len(name) > 3 or int(name) == 0:
+            raise ValueError("key code must be 1..999")
+        return name
+    if name.startswith("KEYCODE_"):
+        return name
+    return "KEYCODE_" + name
+
+
+def key_command(key: str, long_press: bool) -> str:
+    flag: str = "--longpress " if long_press else ""
+    return "input keyevent " + flag + key_name(key)
+
+
+def text_commands(text: str) -> list[str]:
+    """Commands that type `text`, to be run in order.
+
+    `input text` turns the pair %s into a space, so % and s are never sent together.
+    Newline and tab are sent as ENTER and TAB key events.
+    """
+    if len(text) == 0:
+        raise ValueError("text is empty")
+    if len(text) > _MAX_TEXT:
+        raise ValueError("text is longer than " + str(_MAX_TEXT) + " characters")
+    commands: list[str] = []
+    parts: list[str] = []
+    previous: str = ""
+    for ch in text:
+        code: int = ord(ch)
+        key: str = ""
+        if code == 10:
+            key = "input keyevent KEYCODE_ENTER"
+        elif code == 9:
+            key = "input keyevent KEYCODE_TAB"
+        elif code < 32 or code > 126:
+            raise ValueError("type_text supports printable ASCII, newline and tab only; Android's `input text` cannot type other characters (accents, CJK, emoji)")
+        if len(parts) > 0 and (key != "" or len(parts) >= _CHUNK or (previous == "%" and ch == "s")):
+            commands.append("input text " + quote_word("".join(parts)))
+            parts = []
+        if key != "":
+            commands.append(key)
+        else:
+            parts.append(ch)
+        previous = ch
+    if len(parts) > 0:
+        commands.append("input text " + quote_word("".join(parts)))
+    return commands

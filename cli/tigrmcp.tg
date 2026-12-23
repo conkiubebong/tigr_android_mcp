@@ -5,6 +5,10 @@
     tigrmcp shot -s SERIAL -o FILE.png [--region x,y,w,h] [--scale N]
     tigrmcp dump -s SERIAL [--region x,y,w,h] [--mode M] [--contains TEXT] [--all]
 
+    tigrmcp call -s SERIAL TOOL [JSON]          run one tool: tap, find_image, wait_screen, ...
+    tigrmcp start -s SERIAL [--port P] [--wifi] MCP over HTTP, token protected
+    tigrmcp stop -s SERIAL
+
 adb is taken from TIGRMCP_ADB, the Android SDK, or PATH.
 """
 
@@ -138,15 +142,57 @@ def _option(name: str, fallback: str) -> str:
     return fallback
 
 
+def _port() -> int:
+    text: str = _option("--port", "8790")
+    value: int = 0
+    for ch in text:
+        if ch < "0" or ch > "9" or value > 65535:
+            raise OSError("--port must be 1024..65535")
+        value = value * 10 + (ord(ch) - ord("0"))
+    if value < 1024 or value > 65535:
+        raise OSError("--port must be 1024..65535")
+    return value
+
+
+_PID: str = "/data/local/tmp/tigr-http.pid"
+_STOP: str = "test -f " + _PID + " && kill $(cat " + _PID + ") 2>/dev/null; rm -f " + _PID
+
+
+def _start(adb: str, serial: str) -> int:
+    """Start the HTTP server detached on the phone and print how to connect."""
+    port: str = str(_port())
+    wifi: bool = "--wifi" in sys.argv
+    bind: str = "0.0.0.0" if wifi else "127.0.0.1"
+    # Claim the PC port first: otherwise clients would reach whatever already listens there.
+    if not wifi and _run([adb, "-s", serial, "forward", "tcp:" + port, "tcp:" + port], True) != 0:
+        eprint("tigrmcp: cannot forward port " + port + " (already in use on this PC?); choose --port")
+        return 1
+    line: str = (_STOP + "; case $(getprop ro.product.cpu.abi) in arm64*) a=" + _ARM64 + " ;; *) a=" + _ARMV7
+                 + " ;; esac; chmod 755 $a; nohup $a http --bind " + bind + " --port " + port
+                 + " </dev/null >/dev/null 2>&1 & echo $! > " + _PID
+                 + "; sleep 1; kill -0 $(cat " + _PID + ") && echo token=$(cat /data/local/tmp/tigr-token)")
+    code: int = _run([adb, "-s", serial, "shell", "-T", line])
+    if code != 0:
+        eprint("tigrmcp: the server did not start (is the port in use?)")
+        return code
+    host: str = "PHONE_IP"
+    if not wifi:
+        host = "127.0.0.1"
+    print("claude mcp add --transport http android http://" + host + ":" + port + "/mcp --header \"Authorization: Bearer TOKEN\"")
+    if wifi:
+        print("plain HTTP: use only on a network you trust")
+    return 0
+
+
 def _usage() -> int:
-    eprint("usage: tigrmcp run|info|shot|dump -s SERIAL [-o FILE] [--region x,y,w,h] [--scale N] [--mode M] [--contains TEXT] [--all]")
+    eprint("usage: tigrmcp run|info|shot|dump|call|start|stop -s SERIAL [-o FILE] [--region x,y,w,h] [--scale N] [--mode M] [--contains TEXT] [--all]")
     return 2
 
 
 def main() -> int:
     command: str = sys.argv[1] if len(sys.argv) > 1 else ""
     serial: str = _option("-s", _env("ANDROID_SERIAL"))
-    if command not in ["run", "info", "shot", "dump"] or serial == "":
+    if command not in ["run", "info", "shot", "dump", "call", "start", "stop"] or serial == "":
         return _usage()
     try:
         adb: str = _adb_path()
@@ -156,6 +202,20 @@ def main() -> int:
             return _run(base + [_remote("--stdio")])
         if command == "info":
             return _run(base + [_remote("info")])
+        if command == "start":
+            return _start(adb, serial)
+        if command == "stop":
+            return _run(base + [_STOP + "; echo stopped"])
+        if command == "call":
+            at: int = 2
+            while at < len(sys.argv) and sys.argv[at].startswith("-"):
+                at += 2
+            if at >= len(sys.argv):
+                return _usage()
+            call: str = "call " + _device_quote(sys.argv[at])
+            if at + 1 < len(sys.argv) and sys.argv[at + 1].startswith("{"):
+                call += " " + _device_quote(sys.argv[at + 1])
+            return _run(base + [_remote(call)])
         region: str = _option("--region", "")
         extra: str = " --region " + _device_quote(region) if region != "" else ""
         if command == "dump":

@@ -1,0 +1,80 @@
+"""Wait until a screen region changes or becomes stable (android).
+
+One `screencap` per frame (about 0.1 s on an SM-G990E). Only the region's rows are compared,
+with memcmp. Any differing pixel counts as a change (a blinking cursor is never stable).
+Why not screenrecord (SM-G990E, Android 16): the default encoder emits CABAC/High, which
+tigr_h264 refuses, and a static screen yields no frames.
+"""
+
+from android_mcp.region import Region, parse_region
+from agent.libc import c_memcmp, now_ms
+from agent.screen import Frame, capture
+
+
+class Wait:
+    ok: bool
+    elapsed_ms: int
+    frames: int
+
+    def __init__(self, ok: bool, elapsed_ms: int, frames: int) -> None:
+        self.ok = ok
+        self.elapsed_ms = elapsed_ms
+        self.frames = frames
+
+
+def _same(a: Frame, b: Frame, region: str) -> bool:
+    if a.width != b.width or a.height != b.height:
+        return False
+    area: Region = parse_region(region, a.width, a.height)
+    for y in range(area.h):
+        at: int = ((area.y + y) * a.width + area.x) * 4
+        if int(c_memcmp(usize(a.raw.address + a.offset + at), usize(b.raw.address + b.offset + at), usize(area.w * 4))) != 0:
+            return False
+    return True
+
+
+class RegionWatch:
+    region: str
+    last: Frame
+
+    def __init__(self, region: str) -> None:
+        self.region = region
+        self.last = capture()
+
+    def _next(self) -> bool:
+        """Capture a new frame; True when the region differs from the previous one."""
+        frame: Frame = capture()
+        changed: bool = not _same(self.last, frame, self.region)
+        self.last.raw.free()
+        self.last = frame
+        return changed
+
+    def wait_change(self, timeout_ms: int) -> Wait:
+        """ok when the region differs from the last frame seen by this watch."""
+        start: int = now_ms()
+        frames: int = 0
+        while True:
+            changed: bool = self._next()
+            frames += 1
+            elapsed: int = now_ms() - start
+            if changed or elapsed >= timeout_ms:
+                return Wait(changed, elapsed, frames)
+
+    def wait_stable(self, stable_ms: int, timeout_ms: int) -> Wait:
+        """ok when the region stays identical for stable_ms (at least one comparison)."""
+        start: int = now_ms()
+        since: int = start
+        frames: int = 0
+        while True:
+            before: int = now_ms()
+            changed: bool = self._next()
+            frames += 1
+            now: int = now_ms()
+            if changed:
+                since = now
+            stable: bool = not changed and before - since >= stable_ms
+            if stable or now - start >= timeout_ms:
+                return Wait(stable, now - start, frames)
+
+    def close(self) -> None:
+        self.last.raw.free()

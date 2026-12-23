@@ -1,0 +1,327 @@
+"""PNG reader for templates: 8-bit gray, RGB or RGBA, non-interlaced, to packed RGB8.
+
+Self-contained so that the android builds need no further modules. Every input error
+raises ValueError. Alpha is dropped.
+"""
+
+_MAX_SIDE: int = 4096
+_MAX_PIXELS: int = 1048576
+
+_LEN_BASE: list[int] = [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258]
+_LEN_EXTRA: list[int] = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0]
+_DIST_BASE: list[int] = [1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577]
+_DIST_EXTRA: list[int] = [0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13]
+_ORDER: list[int] = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
+
+
+class Picture:
+    """`pixels` holds width*height RGB triples."""
+    width: int
+    height: int
+    pixels: bytearray
+
+    def __init__(self, width: int, height: int, pixels: bytearray) -> None:
+        self.width = width
+        self.height = height
+        self.pixels = pixels
+
+
+class _Stream:
+    data: bytearray
+    pos: int
+    acc: int
+    count: int
+
+    def __init__(self, data: bytearray, pos: int) -> None:
+        self.data = data
+        self.pos = pos
+        self.acc = 0
+        self.count = 0
+
+    def bits(self, size: int) -> int:
+        while self.count < size:
+            if self.pos >= len(self.data):
+                raise ValueError("png: compressed data is truncated")
+            self.acc |= int(self.data[self.pos]) << self.count
+            self.pos += 1
+            self.count += 8
+        value: int = self.acc & ((1 << size) - 1)
+        self.acc >>= size
+        self.count -= size
+        return value
+
+
+class _Huffman:
+    counts: list[int]
+    symbols: list[int]
+
+    def __init__(self, lengths: list[int]) -> None:
+        self.counts = []
+        self.symbols = []
+        for n in range(16):
+            self.counts.append(0)
+        for n in lengths:
+            self.counts[n] += 1
+        left: int = 1
+        for n in range(1, 16):
+            left = left * 2 - self.counts[n]
+            if left < 0:
+                raise ValueError("png: invalid Huffman code")
+        for n in range(1, 16):
+            for symbol in range(len(lengths)):
+                if lengths[symbol] == n:
+                    self.symbols.append(symbol)
+
+    def decode(self, stream: _Stream) -> int:
+        code: int = 0
+        first: int = 0
+        index: int = 0
+        for n in range(1, 16):
+            code |= stream.bits(1)
+            count: int = self.counts[n]
+            if code - first < count:
+                return self.symbols[index + code - first]
+            index += count
+            first = (first + count) << 1
+            code <<= 1
+        raise ValueError("png: invalid Huffman code")
+
+
+def _fixed_lengths() -> list[int]:
+    lengths: list[int] = []
+    for symbol in range(288):
+        lengths.append(8 if symbol < 144 else (9 if symbol < 256 else (7 if symbol < 280 else 8)))
+    return lengths
+
+
+def _dynamic_lengths(stream: _Stream, total: int, code: _Huffman) -> list[int]:
+    lengths: list[int] = []
+    while len(lengths) < total:
+        symbol: int = code.decode(stream)
+        if symbol < 16:
+            lengths.append(symbol)
+            continue
+        value: int = 0
+        repeat: int = 0
+        if symbol == 16:
+            if len(lengths) == 0:
+                raise ValueError("png: repeat without a length")
+            value = lengths[len(lengths) - 1]
+            repeat = 3 + stream.bits(2)
+        elif symbol == 17:
+            repeat = 3 + stream.bits(3)
+        else:
+            repeat = 11 + stream.bits(7)
+        if len(lengths) + repeat > total:
+            raise ValueError("png: too many code lengths")
+        for n in range(repeat):
+            lengths.append(value)
+    return lengths
+
+
+def _codes(stream: _Stream, out: bytearray, at: int, literals: _Huffman, distances: _Huffman) -> int:
+    size: int = len(out)
+    while True:
+        symbol: int = literals.decode(stream)
+        if symbol < 256:
+            if at >= size:
+                raise ValueError("png: too much image data")
+            out[at] = u8(symbol)
+            at += 1
+            continue
+        if symbol == 256:
+            return at
+        symbol -= 257
+        if symbol >= 29:
+            raise ValueError("png: invalid length symbol")
+        length: int = _LEN_BASE[symbol] + stream.bits(_LEN_EXTRA[symbol])
+        d: int = distances.decode(stream)
+        if d >= 30:
+            raise ValueError("png: invalid distance symbol")
+        back: int = _DIST_BASE[d] + stream.bits(_DIST_EXTRA[d])
+        if back > at or length > size - at:
+            raise ValueError("png: invalid back reference")
+        for n in range(length):
+            out[at] = out[at - back]
+            at += 1
+
+
+def _inflate(stream: _Stream, out: bytearray) -> None:
+    """Fill `out` exactly from a raw deflate stream."""
+    at: int = 0
+    last: int = 0
+    while last == 0:
+        last = stream.bits(1)
+        kind: int = stream.bits(2)
+        if kind == 0:
+            stream.acc = 0
+            stream.count = 0
+            length: int = stream.bits(16)
+            if (length ^ stream.bits(16)) != 65535 or length > len(out) - at:
+                raise ValueError("png: invalid stored block")
+            for n in range(length):
+                out[at] = u8(stream.bits(8))
+                at += 1
+        elif kind == 1:
+            short: list[int] = []
+            for n in range(30):
+                short.append(5)
+            at = _codes(stream, out, at, _Huffman(_fixed_lengths()), _Huffman(short))
+        elif kind == 2:
+            literal_count: int = stream.bits(5) + 257
+            distance_count: int = stream.bits(5) + 1
+            code_count: int = stream.bits(4) + 4
+            if literal_count > 286 or distance_count > 30:
+                raise ValueError("png: invalid code counts")
+            small: list[int] = []
+            for n in range(19):
+                small.append(0)
+            for n in range(code_count):
+                small[_ORDER[n]] = stream.bits(3)
+            lengths: list[int] = _dynamic_lengths(stream, literal_count + distance_count, _Huffman(small))
+            first: list[int] = []
+            second: list[int] = []
+            for n in range(len(lengths)):
+                if n < literal_count:
+                    first.append(lengths[n])
+                else:
+                    second.append(lengths[n])
+            at = _codes(stream, out, at, _Huffman(first), _Huffman(second))
+        else:
+            raise ValueError("png: invalid block type")
+    if at != len(out):
+        raise ValueError("png: not enough image data")
+
+
+def _adler32(data: bytearray) -> int:
+    a: int = 1
+    b: int = 0
+    for i in range(len(data)):
+        a += int(data[i])
+        if a >= 65521:
+            a -= 65521
+        b += a
+        if b >= 65521:
+            b -= 65521
+    return (b << 16) | a
+
+
+def _be32(data: bytearray, at: int) -> int:
+    return (int(data[at]) << 24) | (int(data[at + 1]) << 16) | (int(data[at + 2]) << 8) | int(data[at + 3])
+
+
+def _crc(table: list[int], data: bytearray, start: int, count: int) -> int:
+    crc: int = 4294967295
+    for i in range(start, start + count):
+        crc = table[(crc ^ int(data[i])) & 255] ^ (crc >> 8)
+    return crc ^ 4294967295
+
+
+def _unfilter(rows: bytearray, height: int, line: int, bpp: int) -> None:
+    """Undo the scanline filters in place; each row starts with its filter byte."""
+    for y in range(height):
+        start: int = y * (line + 1)
+        kind: int = int(rows[start])
+        if kind > 4:
+            raise ValueError("png: invalid filter")
+        at: int = start + 1
+        for x in range(line):
+            left: int = int(rows[at + x - bpp]) if x >= bpp else 0
+            up: int = int(rows[at + x - line - 1]) if y > 0 else 0
+            guess: int = 0
+            if kind == 1:
+                guess = left
+            elif kind == 2:
+                guess = up
+            elif kind == 3:
+                guess = (left + up) >> 1
+            elif kind == 4:
+                corner: int = int(rows[at + x - line - 1 - bpp]) if x >= bpp and y > 0 else 0
+                pa: int = abs(up - corner)
+                pb: int = abs(left - corner)
+                pc: int = abs(left + up - 2 * corner)
+                guess = left if pa <= pb and pa <= pc else (up if pb <= pc else corner)
+            rows[at + x] = u8((int(rows[at + x]) + guess) & 255)
+
+
+def read_png(data: bytearray) -> Picture:
+    """Decode a PNG of at most 4096 pixels a side and 1048576 pixels in all."""
+    n: int = len(data)
+    if n < 57:
+        raise ValueError("png: file is too short")
+    signature: list[int] = [137, 80, 78, 71, 13, 10, 26, 10]
+    for i in range(8):
+        if int(data[i]) != signature[i]:
+            raise ValueError("png: not a PNG file")
+    table: list[int] = []
+    for i in range(256):
+        c: int = i
+        for k in range(8):
+            c = 3988292384 ^ (c >> 1) if (c & 1) != 0 else c >> 1
+        table.append(c)
+    width: int = 0
+    height: int = 0
+    channels: int = 0
+    packed: bytearray = bytearray(0)
+    at: int = 8
+    idat: int = 0
+    ended: bool = False
+    while not ended:
+        if n - at < 12:
+            raise ValueError("png: truncated chunk")
+        length: int = _be32(data, at)
+        if length > n - at - 12:
+            raise ValueError("png: truncated chunk")
+        kind: int = _be32(data, at + 4)
+        body: int = at + 8
+        if _crc(table, data, at + 4, length + 4) != _be32(data, body + length):
+            raise ValueError("png: CRC mismatch")
+        if at == 8:
+            # IHDR
+            if kind != 1229472850 or length != 13:
+                raise ValueError("png: missing header")
+            width = _be32(data, body)
+            height = _be32(data, body + 4)
+            color: int = int(data[body + 9])
+            channels = 1 if color == 0 else (3 if color == 2 else (4 if color == 6 else 0))
+            if int(data[body + 8]) != 8 or channels == 0 or int(data[body + 10]) != 0 or int(data[body + 11]) != 0 or int(data[body + 12]) != 0:
+                raise ValueError("png: only non-interlaced 8-bit gray, RGB or RGBA is supported")
+            if width < 1 or height < 1 or width > _MAX_SIDE or height > _MAX_SIDE or width * height > _MAX_PIXELS:
+                raise ValueError("png: unsupported size")
+        elif kind == 1229209940:
+            # IDAT chunks must be consecutive.
+            if idat != 0 and idat != at:
+                raise ValueError("png: split image data")
+            for i in range(body, body + length):
+                packed.append(data[i])
+            idat = body + length + 4
+        elif kind == 1229278788:
+            # IEND
+            ended = True
+        elif (int(data[at + 4]) & 32) == 0 and kind != 1347179589:
+            # A critical chunk other than a suggested palette (PLTE).
+            raise ValueError("png: unknown critical chunk")
+        at = body + length + 4
+    size: int = len(packed)
+    if size < 6 or (int(packed[0]) & 15) != 8 or (int(packed[0]) >> 4) > 7 or (int(packed[1]) & 32) != 0 or (int(packed[0]) * 256 + int(packed[1])) % 31 != 0:
+        raise ValueError("png: invalid zlib header")
+    line: int = width * channels
+    rows: bytearray = bytearray((line + 1) * height)
+    stream: _Stream = _Stream(packed, 2)
+    _inflate(stream, rows)
+    # The reader never buffers a whole unread byte, so the checksum starts at `pos`.
+    if size - stream.pos < 4 or _adler32(rows) != _be32(packed, stream.pos):
+        raise ValueError("png: checksum mismatch")
+    _unfilter(rows, height, line, channels)
+    pixels: bytearray = bytearray(width * height * 3)
+    out: int = 0
+    step: int = 0 if channels == 1 else 1
+    for y in range(height):
+        source: int = y * (line + 1) + 1
+        for x in range(width):
+            pixels[out] = rows[source]
+            pixels[out + 1] = rows[source + step]
+            pixels[out + 2] = rows[source + 2 * step]
+            source += channels
+            out += 3
+    return Picture(width, height, pixels)
