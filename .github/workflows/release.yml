@@ -43,6 +43,7 @@ jobs:
         shell: pwsh
         run: |
           $zip = "tigrmcp-${{ github.ref_name }}-windows-x64.zip"
+          Copy-Item android_mcp/LICENSE-MIT, android_mcp/LICENSE-APACHE work/dist/
           Compress-Archive work/dist/* $zip
           "$((Get-FileHash $zip -Algorithm SHA256).Hash.ToLower())  $zip" | Set-Content "$zip.sha256"
           gh release upload "${{ github.ref_name }}" $zip "$zip.sha256" --clobber
