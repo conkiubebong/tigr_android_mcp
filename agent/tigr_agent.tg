@@ -19,7 +19,7 @@ from agent.input import tap, swipe, long_press, key_event, type_text
 from agent.http import serve_http
 from tigr_json import JsonObject, parse_object
 
-VERSION: str = "0.2.0"
+VERSION: str = "0.1.0"
 
 
 def _utf8(data: bytearray) -> str:

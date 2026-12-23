@@ -9,7 +9,10 @@ has: `screencap`, `uiautomator`, `getprop`.
 
 ## Get it
 
-Build from source with DaoMai 0.2.37 and a checkout of
+Download `tigrmcp-<version>-windows-x64.zip` from the
+[latest release](https://github.com/conkiubebong/tigr_android_mcp/releases/latest) and unzip it.
+
+Or build from source with DaoMai 0.2.37 and a checkout of
 [tigr_json](https://github.com/conkiubebong/tigr_json) beside this folder:
 
 ```powershell
