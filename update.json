@@ -1,7 +1,7 @@
 {
   "name": "tigr_android_mcp",
   "description": "MCP server on the Android phone, in Tigr, with a PC launcher: region screenshots and region UI dumps.",
-  "summary": "tigr-agent runs on the phone as the shell user and serves MCP over adb or HTTP: region screenshots and UI dumps, image search, waiting for screen changes, touch and keys. tigrmcp pushes and triggers it. The importable core parses regions and uiautomator XML, reads and writes PNG and finds a template in a screen buffer.",
+  "summary": "tigr-agent runs on the phone as the shell user and serves MCP over adb or HTTP: region screenshots and UI dumps, image search, OCR of the screen text, waiting for screen changes, touch and keys. tigrmcp pushes and triggers it. The importable core parses regions and uiautomator XML, reads and writes PNG and finds a template in a screen buffer.",
   "domain": "android-device",
   "use_when": "Let an AI agent or a script look at an Android phone over adb and read only the screen region it needs.",
   "keywords": [
@@ -14,10 +14,19 @@
     "ui dump",
     "automation",
     "agent",
-    "png"
+    "png",
+    "ocr"
   ],
-  "latest": "v0.2.0",
+  "latest": "v0.3.0",
   "versions": {
+    "v0.3.0": {
+      "url": "https://github.com/conkiubebong/tigr_android_mcp/releases/download/v0.3.0/tigr_android_mcp-v0.3.0.zip",
+      "sha256": "dbfe1d30caef313023d864cc90fc575c480457f12be9be84b8e51290c7a67b69",
+      "date": "2026-12-24",
+      "dependencies": {
+        "tigr_ocr": "v0.1.0"
+      }
+    },
     "v0.2.0": {
       "url": "https://github.com/conkiubebong/tigr_android_mcp/releases/download/v0.2.0/tigr_android_mcp-v0.2.0.zip",
       "sha256": "879567516a91699c3da65cd015026e2e2391ba949625883835f2b16d83a74a38",
