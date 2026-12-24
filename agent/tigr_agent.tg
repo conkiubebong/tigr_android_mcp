@@ -28,7 +28,7 @@ from agent.uinput import uinput_start, uinput_close, touch_backend, sleep_ms
 from agent.ocr import Page, read_page, wait_text, describe, describe_word, describe_match
 from tigr_ocr_android import Reader
 from tigr_ocr_android.search import Match as TextMatch
-VERSION: str = "0.4.0"
+VERSION: str = "0.4.1"
 _MAX_REQUEST: int = 4194304
 
 
