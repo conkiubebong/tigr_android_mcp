@@ -15,7 +15,7 @@ jobs:
   module:
     uses: conkiubebong/Tigr/.github/workflows/module-release.yml@main
     with:
-      daomai-release: v0.2.41
+      daomai-release: v0.2.43
 
   binaries:
     needs: module
@@ -27,7 +27,7 @@ jobs:
       - name: Get DaoMai
         shell: pwsh
         run: |
-          gh release download v0.2.41 --repo conkiubebong/Tigr --pattern '*-windows-x64-embeddable.zip' --dir "$env:RUNNER_TEMP/dm"
+          gh release download v0.2.43 --repo conkiubebong/Tigr --pattern '*-windows-x64-embeddable.zip' --dir "$env:RUNNER_TEMP/dm"
           Expand-Archive (Get-ChildItem "$env:RUNNER_TEMP/dm/*.zip")[0].FullName "$env:RUNNER_TEMP/dm/x"
           "$env:RUNNER_TEMP/dm/x" >> $env:GITHUB_PATH
       - name: Get tigr_ocr_android
