@@ -21,7 +21,7 @@
   "versions": {
     "v0.4.0": {
       "url": "https://github.com/conkiubebong/tigr_android_mcp/releases/download/v0.4.0/tigr_android_mcp-v0.4.0.zip",
-      "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "sha256": "1ec450bedd8686ddc35783cd5295c9c871903fd5e42b5e541634681361dd0e9c",
       "date": "2026-12-24",
       "dependencies": {
         "tigr_ocr_android": "v0.1.0"
