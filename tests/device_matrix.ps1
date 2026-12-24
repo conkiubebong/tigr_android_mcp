@@ -411,6 +411,19 @@ if ($truth.Count -ge 2) {
     Check 'ocr' 'find_text' 'find_text' @{ text = $title } $false '^[1-9] found'
     Check 'ocr' 'find_text ignores case' 'find_text' @{ text = $title.ToUpper() } $false '^[1-9] found'
     Check 'ocr' 'find_text in region without it' 'find_text' @{ text = $title; region = '0,0,100%,5%' } $false '^0 found'
+    $listed = Call 'screen_text' @{ words = $true }
+    Add-Row 'ocr' 'screen_text lists words' (-not $listed.Error -and $listed.Text -match '(?m)^  \S+  tap=\d+,\d+ bounds=') $listed.Ms (($listed.Text -split "\n").Count)
+    # the last word of a row title: its tap point must be inside that title, right of its centre
+    $dump = (Call 'dump_hierarchy').Text
+    $titles = [regex]::Matches($dump, 'TextView "([^"]+ [^" ]{4,})" id=title bounds=(\d+),(\d+),(\d+),(\d+)')
+    if ($titles.Count -gt 0) {
+        $row = $titles[0]
+        $last = ($row.Groups[1].Value -split ' ')[-1]
+        $hit = Call 'find_text' @{ text = $last }
+        $taps = [regex]::Matches($hit.Text, 'tap=(\d+),(\d+)')
+        $in = @($taps | Where-Object { [int]$_.Groups[1].Value -ge [int]$row.Groups[2].Value -and [int]$_.Groups[1].Value -le ([int]$row.Groups[2].Value + [int]$row.Groups[4].Value) -and [int]$_.Groups[2].Value -ge [int]$row.Groups[3].Value -and [int]$_.Groups[2].Value -le ([int]$row.Groups[3].Value + [int]$row.Groups[5].Value) })
+        Add-Row 'ocr' 'find_text taps the word inside its row' ($in.Count -ge 1) $hit.Ms "'$last' of '$($row.Groups[1].Value)' $($row.Groups[2].Value),$($row.Groups[3].Value),$($row.Groups[4].Value),$($row.Groups[5].Value): $($hit.Text)"
+    }
     $before = (Call 'dump_hierarchy').Text
     Check 'ocr' 'click_text' 'click_text' @{ text = $title } $false '^clicked .* via uinput'
     Start-Sleep -Seconds 2

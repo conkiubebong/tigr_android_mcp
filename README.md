@@ -5,7 +5,7 @@ An MCP server that runs on the Android phone, written in Tigr, with a small PC l
 elements, images and text (its own OCR), and touches the phone through a virtual multi-touch screen.
 
 No third-party `.so`, `.dex` or `.apk`. The one Tigr module it needs is
-[tigr_ocr](https://github.com/conkiubebong/tigr_ocr). The agent uses libc and the
+[tigr_ocr_android](https://github.com/conkiubebong/tigr_ocr_android). The agent uses libc and the
 commands every phone already has: `screencap`, `uiautomator`, `uinput`, `input`, `am`, `pm`.
 
 ## Speed
@@ -23,15 +23,16 @@ Median round trip through `tigrmcp run` over USB on a Samsung SM-G990E (Android 
 | `find_image` by name | 879 ms | 576 ms |
 | 100 KB request | 10.3 s | 22 ms |
 
-`dump_hierarchy` takes about 3 s: that time is spent inside Android's `uiautomator`. `screen_text` (v0.3.0) reads the
-same screen from pixels in 570 ms (median of 10, 479 to 647 ms, `tests/device_matrix.ps1`).
+`dump_hierarchy` takes about 3 s: that time is spent inside Android's `uiautomator`. `screen_text` (v0.4.0) reads a
+Settings screen from pixels in 571 ms (median of 10, 436 to 702 ms, `tests/device_matrix.ps1`);
+that time includes the capture.
 
 ## Get it
 
 Download `tigrmcp-<version>-windows-x64.zip` from the
 [latest release](https://github.com/conkiubebong/tigr_android_mcp/releases/latest) and unzip it.
 
-Or build from source with DaoMai 0.2.37, with `tigr_ocr` cloned next to this repository (or
+Or build from source with DaoMai 0.2.41 or later, with `tigr_ocr_android` cloned next to this repository (or
 `TIGR_OCR` set to its folder):
 
 ```powershell
@@ -58,13 +59,15 @@ It works the same over wireless debugging (`adb connect`).
 | `device_info` | | model, Android, ABI, screen size, orientation, touch backend |
 | `screenshot` | `region`, `scale` (1..8) | PNG image |
 | `dump_hierarchy` | `region`, `mode`, `contains`, `all`, `xml` | one line per node with tap point |
-| `screen_text` | `region`, `min_confidence` | every text line read from the pixels, with tap point |
-| `find_text` | `text`, `exact`, `instance`, `region`, `timeout` | where that text is |
-| `click_text` | as `find_text` | taps it |
+| `screen_text` | `region`, `min_confidence`, `words` | every text line read from the pixels, with tap point; `words` adds each word |
+| `find_text` | `text`, `exact`, `instance`, `region`, `timeout` | the box of the words that hold the text |
+| `click_text` | as `find_text` | taps those words |
 | `wait_screen` | `mode` (`change`, `stable`), `region`, `stable`, `timeout` | state and time taken |
 
 The text tools use OCR, so they work where `uiautomator dump` does not: games, canvases, video
 overlays, animating screens. They ignore letter case and allow one wrong letter in eight.
+`find_text` and `click_text` aim at the words asked for, so a link inside a sentence is tapped where
+it is, not in the middle of the line.
 
 ### Elements and images
 

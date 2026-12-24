@@ -1,12 +1,12 @@
-"""Text on the screen, read by tigr_ocr: list it, find it, wait for it."""
+"""Text on the screen, read by tigr_ocr_android: list it, find it, wait for it."""
 
 import mem
 from android_mcp.region import Region, parse_region
 from agent.libc import now_ms
 from agent.screen import Frame, capture
-from tigr_ocr import Reader, TextLine
-from tigr_ocr.search import find
-from tigr_ocr.android.parallel import read_screen
+from tigr_ocr_android import Reader, TextLine, Word
+from tigr_ocr_android.search import Match, locate
+from tigr_ocr_android.android.parallel import read_screen
 
 
 def _grey(frame: Frame, area: Region) -> bytearray:
@@ -36,7 +36,7 @@ class Page:
 
 
 def read_page(reader: Reader, region: str, min_confidence: float) -> Page:
-    """One capture; line boxes are in screen pixels."""
+    """One capture; line and word boxes are in screen pixels."""
     frame: Frame = capture()
     area: Region = parse_region(region, frame.width, frame.height)
     grey: bytearray = _grey(frame, area)
@@ -47,20 +47,39 @@ def read_page(reader: Reader, region: str, min_confidence: float) -> Page:
         line.right += area.x
         line.top += area.y
         line.bottom += area.y
+        for word in line.words:
+            word.left += area.x
+            word.right += area.x
     return Page(area, frame.width, frame.height, lines)
 
 
+def _where(text: str, left: int, top: int, right: int, bottom: int) -> str:
+    return "".join([text, "  tap=", str((left + right) // 2), ",", str((top + bottom) // 2),
+                    " bounds=", str(left), ",", str(top), ",", str(right), ",", str(bottom)])
+
+
 def describe(line: TextLine) -> str:
-    return "".join([line.text, "  tap=", str((line.left + line.right) // 2), ",", str((line.top + line.bottom) // 2),
-                    " bounds=", str(line.left), ",", str(line.top), ",", str(line.right), ",", str(line.bottom)])
+    return _where(line.text, line.left, line.top, line.right, line.bottom)
 
 
-def wait_text(reader: Reader, query: str, region: str, exact: bool, instance: int, timeout_ms: int) -> list[TextLine]:
-    """Read until more than `instance` lines hold `query`, or the time is up."""
+def describe_word(line: TextLine, word: Word) -> str:
+    return "  " + _where(word.text, word.left, line.top, word.right, line.bottom)
+
+
+def describe_match(match: Match) -> str:
+    """The words found; the whole line follows when it says more."""
+    out: str = _where(match.text, match.left, match.top, match.right, match.bottom)
+    if match.text == match.line.text:
+        return out
+    return "".join([out, "  line=", match.line.text])
+
+
+def wait_text(reader: Reader, query: str, region: str, exact: bool, instance: int, timeout_ms: int) -> list[Match]:
+    """Read until more than `instance` places hold `query`, or the time is up."""
     if query == "":
         raise ValueError("missing argument: text")
     start: int = now_ms()
     while True:
-        found: list[TextLine] = find(read_page(reader, region, 0.5).lines, query, exact)
+        found: list[Match] = locate(read_page(reader, region, 0.5).lines, query, exact)
         if len(found) > instance or now_ms() - start >= timeout_ms:
             return found

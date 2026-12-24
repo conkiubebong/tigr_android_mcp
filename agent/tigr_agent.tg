@@ -25,9 +25,10 @@ from agent.input import play, key_event, key_combination, type_text
 from agent.apps import app_start, app_stop, app_clear, app_current, app_list, notifications
 from agent.http import serve_http
 from agent.uinput import uinput_start, uinput_close, touch_backend, sleep_ms
-from agent.ocr import Page, read_page, wait_text, describe
-from tigr_ocr import Reader, TextLine
-VERSION: str = "0.3.0"
+from agent.ocr import Page, read_page, wait_text, describe, describe_word, describe_match
+from tigr_ocr_android import Reader
+from tigr_ocr_android.search import Match as TextMatch
+VERSION: str = "0.4.0"
 _MAX_REQUEST: int = 4194304
 
 
@@ -283,23 +284,27 @@ def _ocr_tool(name: str, args: Json) -> str:
         start: int = now_ms()
         page: Page = read_page(reader, region, args.number("min_confidence", 0.6))
         out: list[str] = ["".join(["screen=", str(page.width), "x", str(page.height), " lines=", str(len(page.lines)), " ms=", str(now_ms() - start)])]
+        words: bool = args.boolean("words", False)
         for line in page.lines:
             out.append(describe(line))
+            if words:
+                for word in line.words:
+                    out.append(describe_word(line, word))
         return "\n".join(out)
     instance: int = args.integer("instance", 0)
     if instance < 0:
         raise ValueError("instance counts from 0")
-    found: list[TextLine] = wait_text(reader, args.string("text", ""), region, args.boolean("exact", False), instance, _timeout_ms(args, 0.0))
+    found: list[TextMatch] = wait_text(reader, args.string("text", ""), region, args.boolean("exact", False), instance, _timeout_ms(args, 0.0))
     if name == "find_text":
         lines: list[str] = [str(len(found)) + " found"]
-        for line in found:
-            lines.append(describe(line))
+        for match in found:
+            lines.append(describe_match(match))
         return "\n".join(lines)
     if len(found) <= instance:
         raise OSError("text not on the screen (" + str(len(found)) + " found, instance " + str(instance) + " asked)")
-    target: TextLine = found[instance]
-    used: str = play(click((target.left + target.right) // 2, (target.top + target.bottom) // 2))
-    return "clicked " + describe(target) + " via " + used
+    target: TextMatch = found[instance]
+    used: str = play(click(target.tap_x(), target.tap_y()))
+    return "clicked " + describe_match(target) + " via " + used
 
 
 def _run_tool(name: str, args: Json) -> str:
@@ -462,9 +467,9 @@ def _tools(full: bool) -> str:
     t.append(_tool("long_click_element", "Long-click the element matching a selector.", s + ",duration:n"))
     t.append(_tool("set_text", "Click the element matching a selector, clear it and type value (ASCII).", s + ",value:s", "value"))
     t.append(_tool("wait_element", "Wait until a selector matches, or with gone until it no longer does.", s + ",gone:b"))
-    t.append(_tool("screen_text", "Read the text on the screen with on-device OCR, with tap points (about 1 s). Works where dump_hierarchy does not: games, canvases, WebViews, animating screens." + r, "region:s,min_confidence:n"))
-    t.append(_tool("find_text", "Find text on the screen by OCR; case is ignored, exact matches a whole line. timeout waits for it.", "text:s,exact:b,instance:i,region:s,timeout:n", "text"))
-    t.append(_tool("click_text", "Find text on the screen by OCR and click it.", "text:s,exact:b,instance:i,region:s,timeout:n", "text"))
+    t.append(_tool("screen_text", "Read the text on the screen with on-device OCR, with tap points (about 1 s). Works where dump_hierarchy does not: games, canvases, WebViews, animating screens. words adds a tap point for every word." + r, "region:s,min_confidence:n,words:b"))
+    t.append(_tool("find_text", "Find text on the screen by OCR and give the box of the words that hold it; case is ignored, exact matches a whole line. timeout waits for it.", "text:s,exact:b,instance:i,region:s,timeout:n", "text"))
+    t.append(_tool("click_text", "Find text on the screen by OCR and click those words.", "text:s,exact:b,instance:i,region:s,timeout:n", "text"))
     t.append(_tool("save_template", "Crop a region of the current screen and keep it on the phone under a name." + r, "name:s,region:s", "name,region"))
     t.append(_tool("find_image", "Find a saved template (name) or a PNG (template_base64) on the screen. tolerance 0..255." + r, image + ",max_results:i"))
     t.append(_tool("click_image", "Find a template on the screen and click it.", image))

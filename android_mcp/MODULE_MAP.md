@@ -27,7 +27,7 @@ The core imports nothing from `agent/` or `cli/`.
 
 ## Dependencies
 
-`tigr_ocr` (used by `agent/ocr.tg` and `agent/tigr_agent.tg`). The `android_mcp` package itself imports no module.
+`tigr_ocr_android` (used by `agent/ocr.tg` and `agent/tigr_agent.tg`). The `android_mcp` package itself imports no module.
 
 ## Sources
 
