@@ -17,8 +17,16 @@
     "png",
     "ocr"
   ],
-  "latest": "v0.4.0",
+  "latest": "v0.4.1",
   "versions": {
+    "v0.4.1": {
+      "url": "https://github.com/conkiubebong/tigr_android_mcp/releases/download/v0.4.1/tigr_android_mcp-v0.4.1.zip",
+      "sha256": "530847ea926e795b449f210a217f2ffa03420463408a982142f7acaabe6e428b",
+      "date": "2026-12-25",
+      "dependencies": {
+        "tigr_ocr_android": "v0.1.0"
+      }
+    },
     "v0.4.0": {
       "url": "https://github.com/conkiubebong/tigr_android_mcp/releases/download/v0.4.0/tigr_android_mcp-v0.4.0.zip",
       "sha256": "1ec450bedd8686ddc35783cd5295c9c871903fd5e42b5e541634681361dd0e9c",
