@@ -57,6 +57,8 @@ It works the same over wireless debugging (`adb connect`).
 | Tool | Arguments | Result |
 | --- | --- | --- |
 | `device_info` | | model, Android, ABI, screen size, orientation, touch backend |
+| `device_state` | | `key=value` lines: battery, saver, Wi-Fi, Bluetooth, airplane mode, data, location, brightness, screen timeout, font scale, dark theme, volumes, storage, time zone, model, Android; about 0.65 s on an SM-G990E |
+| `open_page` | `page`: settings, battery, storage, display, screen_timeout, text_size, dark_theme, sound, network, bluetooth, location, date_time, about, all_apps, notifications | opens that Settings page directly, about 0.4 s |
 | `screenshot` | `region`, `scale` (1..8) | PNG image |
 | `dump_hierarchy` | `region`, `mode`, `contains`, `all`, `xml` | one line per node with tap point |
 | `screen_text` | `region`, `min_confidence`, `words` | every text line read from the pixels, with tap point; `words` adds each word |

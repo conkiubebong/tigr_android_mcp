@@ -1,0 +1,154 @@
+"""Soạn một status Facebook tiếng Việt từ file UTF-8, chạy trên điện thoại (shell user).
+
+usage: dang_status <noi_dung.txt> [--dang] [--chi-go]
+
+Mặc định: mở Facebook, mở ô soạn bài, gõ nội dung, đọc lại để so, rồi DỪNG cho người xem.
+--dang    bấm nút Đăng sau khi nội dung đọc lại khớp.
+--chi-go  không mở Facebook: gõ vào ô đang được chọn trên màn hình (để thử).
+
+Cần bàn phím DaoMaiIME (com.daomai.agent): nó nhận chữ Unicode qua broadcast ADB_INPUT_B64.
+Bàn phím đang dùng được trả lại khi xong. Tự động hoá tài khoản cá nhân trái điều khoản
+của Meta: tài khoản có thể bị khoá hoặc bắt xác minh."""
+
+import sys
+import mem
+from agent.libc import shell, quote, load_file, temp_path, now_ms, Buffer
+from android_mcp.uidump import UiNode, parse_nodes
+
+IME: str = "com.daomai.agent/.DaoMaiIME"
+FACEBOOK: str = "com.facebook.katana"
+
+
+def _read(path: str, remove: bool = False) -> str:
+    data: Buffer = load_file(path, remove)
+    raw: list[u8] = []
+    for i in range(data.size):
+        raw.append(u8(mem.read_u8(data.address + i)))
+    data.free()
+    return raw.decode_utf8()
+
+
+def _output(command: str) -> str:
+    path: str = temp_path(".out")
+    shell(command + " > " + quote(path) + " 2>/dev/null")
+    return _read(path, True).strip()
+
+
+def _screen() -> list[UiNode]:
+    """The nodes on screen now, or none when uiautomator cannot dump (an animating screen)."""
+    path: str = temp_path(".xml")
+    shell("rm -f " + quote(path))
+    shell("uiautomator dump " + quote(path) + " >/dev/null 2>&1")
+    empty: list[UiNode] = []
+    if not shell("test -f " + quote(path)):
+        return empty
+    return parse_nodes(_read(path, True))
+
+
+def _is_field(node: UiNode) -> bool:
+    # Search boxes and many composers use the auto-complete subclass.
+    return node.cls.endswith("EditText") or node.cls.endswith("AutoCompleteTextView")
+
+
+def _wait_node(labels: list[str], exact: bool, edit: bool, seconds: int) -> list[UiNode]:
+    """The first node whose text or description holds one of `labels` (or, with `edit`,
+    the first text field), as a list of one; empty after `seconds`."""
+    end: int = now_ms() + seconds * 1000
+    found: list[UiNode] = []
+    while True:
+        for node in _screen():
+            if edit:
+                if _is_field(node):
+                    found.append(node)
+                    return found
+                continue
+            for label in labels:
+                if (exact and (node.text == label or node.desc == label)) or (not exact and (node.text.find(label) >= 0 or node.desc.find(label) >= 0)):
+                    found.append(node)
+                    return found
+        if now_ms() > end:
+            return found
+        shell("sleep 1")
+
+
+def _tap(node: UiNode) -> None:
+    shell("input tap " + str((node.x1 + node.x2) // 2) + " " + str((node.y1 + node.y2) // 2))
+    shell("sleep 1")
+
+
+def _flat(text: str) -> str:
+    return text.replace("\r", "").replace("\n", " ").strip()
+
+
+def _compose(path: str, content: str, post: bool, type_only: bool) -> bool:
+    if not type_only:
+        shell("input keyevent KEYCODE_WAKEUP")
+        if not shell("monkey -p " + FACEBOOK + " -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1"):
+            print("Lỗi: không mở được Facebook (đã cài và đăng nhập chưa?)")
+            return False
+        entry: list[UiNode] = _wait_node(["Bạn đang nghĩ gì", "What's on your mind"], False, False, 20)
+        if len(entry) == 0:
+            print("Lỗi: không thấy ô \"Bạn đang nghĩ gì?\" trên màn hình")
+            return False
+        _tap(entry[0])
+        field: list[UiNode] = _wait_node([], False, True, 15)
+        if len(field) == 0:
+            print("Lỗi: không thấy ô soạn bài")
+            return False
+        _tap(field[0])
+    shell("am broadcast -a ADB_CLEAR_TEXT >/dev/null 2>&1")
+    if not shell("am broadcast -a ADB_INPUT_B64 --es msg \"$(base64 -w0 " + quote(path) + ")\" >/dev/null 2>&1"):
+        print("Lỗi: không gửi được chữ tới bàn phím")
+        return False
+    shell("sleep 2")
+    typed: bool = False
+    for node in _screen():
+        if _is_field(node) and _flat(node.text) == _flat(content):
+            typed = True
+    if not typed:
+        print("Lỗi: đọc lại màn hình không khớp nội dung, không đăng")
+        return False
+    print("Đã gõ đúng", len(content), "ký tự")
+    if not post:
+        print("Dừng ở đây. Xem lại trên máy rồi tự bấm Đăng, hoặc chạy lại với --dang")
+        return True
+    button: list[UiNode] = _wait_node(["ĐĂNG", "Đăng", "POST", "Post"], True, False, 5)
+    if len(button) == 0:
+        print("Lỗi: không thấy nút Đăng")
+        return False
+    _tap(button[0])
+    print("Đã bấm Đăng; hãy kiểm tra trên trang cá nhân")
+    return True
+
+
+def main() -> None:
+    argv: list[str] = sys.argv
+    path: str = ""
+    post: bool = False
+    type_only: bool = False
+    for i in range(1, len(argv)):
+        if argv[i] == "--dang":
+            post = True
+        elif argv[i] == "--chi-go":
+            type_only = True
+        else:
+            path = argv[i]
+    if path == "" or (post and type_only):
+        print("usage: dang_status <noi_dung.txt> [--dang] [--chi-go]")
+        sys.exit(2)
+    content: str = _read(path).strip()
+    if content == "":
+        print("Lỗi: file nội dung rỗng")
+        sys.exit(1)
+    before: str = _output("settings get secure default_input_method")
+    if before != IME and not shell("ime enable " + IME + " >/dev/null && ime set " + IME + " >/dev/null"):
+        print("Lỗi: máy này chưa có bàn phím DaoMaiIME")
+        sys.exit(1)
+    ok: bool = _compose(path, content, post, type_only)
+    if before != IME and before != "" and before != "null":
+        shell("ime set " + quote(before) + " >/dev/null")
+    if not ok:
+        sys.exit(1)
+
+
+main()

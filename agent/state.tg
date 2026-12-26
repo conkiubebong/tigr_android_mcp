@@ -1,0 +1,110 @@
+"""Fast ways to the phone's settings: open a page by its intent action, and read the main
+values without opening anything.
+
+Both take fixed words only: nothing from the caller reaches the shell."""
+
+from agent.libc import shell
+from agent.display import output
+
+_PAGES: list[list[str]] = [
+    ["settings", "android.settings.SETTINGS"],
+    ["battery", "android.intent.action.POWER_USAGE_SUMMARY"],
+    ["storage", "android.settings.INTERNAL_STORAGE_SETTINGS"],
+    ["display", "android.settings.DISPLAY_SETTINGS"],
+    ["screen_timeout", "android.settings.SCREEN_TIMEOUT_SETTINGS"],
+    ["text_size", "android.settings.TEXT_READING_SETTINGS"],
+    ["dark_theme", "android.settings.DARK_THEME_SETTINGS"],
+    ["sound", "android.settings.SOUND_SETTINGS"],
+    ["network", "android.settings.WIRELESS_SETTINGS"],
+    ["bluetooth", "android.settings.BLUETOOTH_SETTINGS"],
+    ["location", "android.settings.LOCATION_SOURCE_SETTINGS"],
+    ["date_time", "android.settings.DATE_SETTINGS"],
+    ["about", "android.settings.DEVICE_INFO_SETTINGS"],
+    ["all_apps", "android.settings.APPLICATION_SETTINGS"],
+    ["notifications", "android.settings.NOTIFICATION_SETTINGS"],
+]
+
+
+def page_names() -> str:
+    names: list[str] = []
+    for row in _PAGES:
+        names.append(row[0])
+    return ", ".join(names)
+
+
+def open_page(name: str) -> str:
+    """Start a Settings page in a fresh task, and wait until it is launched."""
+    for row in _PAGES:
+        if row[0] == name:
+            said: str = output("am start -W -f 0x10008000 -a " + row[1] + " | grep -m1 '^Status:'")
+            if said != "Status: ok":
+                raise OSError("this phone did not open " + name)
+            return "opened " + name
+    raise ValueError("page is one of: " + page_names())
+
+
+def device_state() -> str:
+    """One "key=value" line per setting that can be read; a line is left out if it cannot."""
+    script: str = "; ".join([
+        "b=$(dumpsys battery)",
+        "echo \"battery_percent=$(echo \"$b\" | grep -m1 ' level:' | tr -dc 0-9)\"",
+        "echo \"battery_status=$(echo \"$b\" | grep -m1 ' status:' | tr -dc 0-9)\"",
+        "echo \"battery_temp_tenths=$(echo \"$b\" | grep -m1 ' temperature:' | tr -dc 0-9)\"",
+        "echo \"battery_saver=$(settings get global low_power)\"",
+        "echo \"wifi=$(settings get global wifi_on)\"",
+        "echo \"bluetooth=$(settings get global bluetooth_on)\"",
+        "echo \"airplane_mode=$(settings get global airplane_mode_on)\"",
+        "echo \"mobile_data=$(settings get global mobile_data)\"",
+        "echo \"data_saver=$(cmd netpolicy get restrict-background)\"",
+        "echo \"location=$(settings get secure location_mode)\"",
+        "echo \"brightness=$(settings get system screen_brightness)\"",
+        "echo \"auto_brightness=$(settings get system screen_brightness_mode)\"",
+        "echo \"screen_timeout_ms=$(settings get system screen_off_timeout)\"",
+        "echo \"font_scale=$(settings get system font_scale)\"",
+        "echo \"dark_theme=$(cmd uimode night)\"",
+        "echo \"media_volume=$(cmd media_session volume --stream 3 --get | sed -n 's/.*volume is \\([0-9]*\\) in range \\[0..\\([0-9]*\\)\\].*/\\1 of \\2/p')\"",
+        "echo \"ring_volume=$(cmd media_session volume --stream 2 --get | sed -n 's/.*volume is \\([0-9]*\\) in range \\[0..\\([0-9]*\\)\\].*/\\1 of \\2/p')\"",
+        "echo \"storage_kb=$(df /data | tail -n 1 | awk '{print $2, $4}')\"",
+        "echo \"timezone=$(getprop persist.sys.timezone)\"",
+        "echo \"model=$(getprop ro.product.model)\"",
+        "echo \"android=$(getprop ro.build.version.release)\"",
+    ])
+    out: list[str] = []
+    for line in output(script).split("\n"):
+        at: int = line.find("=")
+        if at < 0:
+            continue
+        key: str = line[:at]
+        value: str = line[at + 1:].strip()
+        if value == "" or value == "null":
+            continue
+        if key == "battery_status":
+            key = "charging"
+            value = "yes" if value == "2" else "full" if value == "5" else "no"
+        elif key == "battery_temp_tenths":
+            key = "battery_temperature_c"
+            value = str(int(value) // 10) + "." + str(int(value) % 10)
+        elif key == "battery_saver" or key == "airplane_mode" or key == "mobile_data" or key == "auto_brightness":
+            value = "on" if value == "1" else "off"
+        elif key == "wifi" or key == "bluetooth":
+            value = "on" if value == "1" or value == "2" else "off"
+        elif key == "data_saver":
+            value = "on" if value.endswith("enabled") else "off"
+        elif key == "location":
+            value = "off" if value == "0" else "on"
+        elif key == "brightness":
+            value = value + " of 255"
+        elif key == "screen_timeout_ms":
+            key = "screen_timeout_seconds"
+            value = str(int(value) // 1000)
+        elif key == "dark_theme":
+            value = "on" if value.endswith("yes") else "off" if value.endswith("no") else value
+        elif key == "storage_kb":
+            part: list[str] = value.split(" ")
+            if len(part) != 2:
+                continue
+            out.append("data_partition_gb=" + str(int(part[0]) // 1000000))
+            key = "storage_free_gb"
+            value = str(int(part[1]) // 1000000)
+        out.append(key + "=" + value)
+    return "\n".join(out)

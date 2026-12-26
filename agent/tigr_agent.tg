@@ -23,6 +23,7 @@ from agent.screen import Shot, take_shot, save_template, load_template, find_ima
 from agent.stream import Wait, RegionWatch
 from agent.input import play, key_event, key_combination, type_text
 from agent.apps import app_start, app_stop, app_clear, app_current, app_list, notifications
+from agent.state import open_page, page_names, device_state
 from agent.http import serve_http
 from agent.uinput import uinput_start, uinput_close, touch_backend, sleep_ms
 from agent.ocr import Page, read_page, wait_text, describe, describe_word, describe_match
@@ -315,6 +316,10 @@ def _run_tool(name: str, args: Json) -> str:
         return done
     if name == "device_info":
         return device_info()
+    if name == "device_state":
+        return device_state()
+    if name == "open_page":
+        return open_page(args.string("page", ""))
     if name == "dump_hierarchy" or name == "ui_dump":
         if args.boolean("xml", False):
             return _hierarchy()
@@ -460,6 +465,8 @@ def _tools(full: bool) -> str:
     image: str = "name:s,template_base64:s,region:s,tolerance:i,timeout:n"
     t: list[str] = []
     t.append(_tool("device_info", "Model, Android version, ABI, screen size, orientation and touch backend.", ""))
+    t.append(_tool("device_state", "Read battery, saver, wifi, bluetooth, airplane mode, data, location, brightness, screen timeout, font scale, dark theme, volumes, storage, time zone and model at once, without opening anything.", ""))
+    t.append(_tool("open_page", "Open a Settings page directly. page: " + page_names() + ".", "page:s", "page"))
     t.append(_tool("screenshot", "PNG of the screen or a region, cropped on the phone. scale 1..8 shrinks it." + r, "region:s,scale:i"))
     t.append(_tool("dump_hierarchy", "UI nodes of a region with tap points (about 2 s). mode: intersects, center or inside. xml gives the raw XML." + r, "region:s,mode:s,contains:s,all:b,xml:b"))
     t.append(_tool("find_element", "List UI elements matching a selector. timeout waits for the first match.", s))
